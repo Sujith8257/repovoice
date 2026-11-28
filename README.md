@@ -16,7 +16,7 @@ A standalone, local-first, open-source infrastructure layer that lets any develo
 Client App (TS / Python SDK)
         │  WebSocket /v1/voice/session
         ▼
-Pluggable Voice Runtime          ← OpenAI Realtime,
+Pluggable Voice Runtime          ← OpenAI Realtime, ElevenLabs,
         │                           or Modular (Whisper → LLM → TTS)
         │                           (Gemini Live schema-defined / planned)
         │  POST /tools/call
@@ -47,8 +47,10 @@ Your Application (HTTP API / DB / Functions)
 ## Quick Start
 
 ```bash
-# In any repo — scan routes, generate MCP server, write policy + config
+# In any repo — scan routes (OpenAPI, Express, Fastify, Next.js App Router, FastAPI, Flask, Go),
+# generate MCP server, write policy + config
 npx @voice-infra-mcp/cli init .
+# Optional provider templates: --template groq-elevenlabs | elevenlabs
 
 # Edit voice-mcp.config.yaml → point to your LLM/STT/TTS endpoints
 
@@ -66,6 +68,7 @@ npx @voice-infra-mcp/cli serve --target-url http://127.0.0.1:3000
 node examples/todo-app/server.mjs
 npx @voice-infra-mcp/cli init examples/todo-app
 npx @voice-infra-mcp/cli dev --dir examples/todo-app --target-url http://127.0.0.1:3000
+# Open examples/voice-web/index.html in your browser to test the WebSocket voice UI
 ```
 
 ### TypeScript client
@@ -103,19 +106,18 @@ async with VoiceAgentClient('ws://localhost:4100/v1/voice/session') as c:
 
 The gateway auto-tags every tool:
 
-| HTTP Method | Risk Level | Default (read-only mode) |
-|---|---|---|
-| GET / HEAD | `read` | ✅ Allowed |
-| POST / PUT / PATCH | `write` | 🔒 Blocked (or ⚠️ Confirm) |
-| DELETE | `destructive` | 🚫 Denied |
+| HTTP Method | Risk Level | `read-only` (default) | `read-write` |
+|---|---|---|---|
+| GET / HEAD | `read` | ✅ Allowed | ✅ Allowed |
+| POST / PUT / PATCH | `write` | 🚫 Denied | ⚠️ Confirm |
+| DELETE | `destructive` | 🚫 Denied | 🚫 Denied |
 
-Edit `voice-mcp.policy.yaml` to change modes or allow specific write tools:
+Edit `voice-mcp.policy.yaml` to change modes or override specific tools:
 
 ```yaml
 mode: read-write        # read-only | read-write | custom
-tools:
-  delete_todo:
-    policy: confirm     # allow | deny | confirm
+toolRules:
+  delete_todo: confirm  # allow | deny | confirm
 ```
 
 ---
@@ -129,9 +131,9 @@ npm install
 # Build all packages
 npm run build
 
-# Run all tests (32 TS + 12 Python)
+# Run all tests (37 TS + 12 Python)
 npm run test
-cd packages/sdk-python && python -m pytest -v
+cd packages/sdk-python && pip install -e ".[dev]" && pytest -v
 
 # Type-check
 npm run typecheck

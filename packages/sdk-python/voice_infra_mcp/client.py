@@ -222,7 +222,9 @@ class VoiceAgentClient:
 
     async def receive_event(self) -> VoiceEvent | None:
         """Receive and dispatch a single event, returning None when the socket closes."""
-        ws = self._require_connection()
+        ws = self._ws
+        if ws is None:
+            raise RuntimeError("VoiceAgentClient is not connected. Call connect() first.")
         try:
             raw = await ws.recv()
         except ConnectionClosed:
@@ -234,7 +236,7 @@ class VoiceAgentClient:
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         """Yield events from the server until the WebSocket connection closes."""
-        while self.connected:
+        while self._ws is not None:
             event = await self.receive_event()
             if event is None:
                 break

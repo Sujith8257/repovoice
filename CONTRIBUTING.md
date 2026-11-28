@@ -10,6 +10,11 @@ cd repovoice
 npm install
 npm run build
 npm run test
+
+# Python SDK
+cd packages/sdk-python
+pip install -e ".[dev]"
+pytest -v
 ```
 
 ## Commit Convention
@@ -35,7 +40,7 @@ Examples:
 
 1. Fork the repo and create a branch: `git checkout -b feat/my-feature`
 2. Make your changes with tests
-3. Ensure `npm run typecheck && npm run build && npm run test` all pass
+3. Ensure `npm run build && npm run typecheck && npm run test` all pass
 4. Open a pull request with a clear description
 
 ## Reporting Issues
