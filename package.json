@@ -1,0 +1,15 @@
+{
+  "name": "repovoice",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm --workspaces run build",
+    "test": "npm --workspaces run test",
+    "typecheck": "npm --workspaces run typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

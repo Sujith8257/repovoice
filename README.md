@@ -1,0 +1,141 @@
+# repovoice
+
+> **@voice-infra-mcp** — Connect any application to a voice agent in minutes.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![npm workspaces](https://img.shields.io/badge/npm-workspaces-blue.svg)](https://docs.npmjs.com/cli/v8/using-npm/workspaces)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg)](https://www.typescriptlang.org/)
+
+A standalone, local-first, open-source infrastructure layer that lets any developer connect a voice agent to any application repository — without manually building MCP servers, audio pipelines, or access-control guardrails.
+
+---
+
+## How it works
+
+```
+Client App (TS / Python SDK)
+        │  WebSocket /v1/voice/session
+        ▼
+Pluggable Voice Runtime          ← OpenAI Realtime, Gemini Live,
+        │                           or Modular (Whisper → LLM → TTS)
+        │  POST /tools/call
+        ▼
+MCP Gateway & Policy Engine      ← read / write / destructive tags
+        │                           confirmation tokens, audit log
+        │  Generated MCP server
+        ▼
+Your Application (HTTP API / DB / Functions)
+```
+
+---
+
+## Packages
+
+| Package | Description |
+|---|---|
+| [`@voice-infra-mcp/core`](packages/core) | Shared Zod schemas + TypeScript types |
+| [`@voice-infra-mcp/mcp-generator`](packages/mcp-generator) | Repo scanner & MCP server generator |
+| [`@voice-infra-mcp/gateway`](packages/gateway) | Policy engine + Fastify MCP gateway |
+| [`@voice-infra-mcp/voice-runtime`](packages/voice-runtime) | Pluggable voice session server |
+| [`@voice-infra-mcp/cli`](packages/cli) | `voice-mcp` CLI (`init / dev / policy`) |
+| [`@voice-infra-mcp/sdk-ts`](packages/sdk-ts) | TypeScript/Node WebSocket client |
+| [`voice-infra-mcp`](packages/sdk-python) | Python async WebSocket client |
+
+---
+
+## Quick Start
+
+```bash
+# In any repo — scan routes, generate MCP server, write policy + config
+npx @voice-infra-mcp/cli init .
+
+# Edit voice-mcp.config.yaml → point to your LLM/STT/TTS endpoints
+
+# Start the full voice stack (gateway :4101, voice session WS :4100)
+npx @voice-infra-mcp/cli dev
+```
+
+### TypeScript client
+
+```ts
+import { VoiceAgentClient } from '@voice-infra-mcp/sdk-ts';
+
+const client = new VoiceAgentClient({ url: 'ws://localhost:4100/v1/voice/session' });
+await client.connect();
+
+client.on('transcript', (e) => console.log('User said:', e.text));
+client.on('audio',      (e) => playAudio(e.chunk));
+client.on('confirmation_required', async (e) => {
+  const approved = await askUser(`Allow "${e.tool}"?`);
+  client.confirmToolCall(e.callId, e.confirmationToken, approved);
+});
+
+client.sendText('List all todos');
+```
+
+### Python client
+
+```python
+from voice_infra_mcp import VoiceAgentClient
+
+async with VoiceAgentClient('ws://localhost:4100/v1/voice/session') as c:
+    await c.send_text('List all todos')
+    async for event in c:
+        print(event)
+```
+
+---
+
+## Access Control
+
+The gateway auto-tags every tool:
+
+| HTTP Method | Risk Level | Default (read-only mode) |
+|---|---|---|
+| GET / HEAD | `read` | ✅ Allowed |
+| POST / PUT / PATCH | `write` | 🔒 Blocked (or ⚠️ Confirm) |
+| DELETE | `destructive` | 🚫 Denied |
+
+Edit `voice-mcp.policy.yaml` to change modes or allow specific write tools:
+
+```yaml
+mode: read-write        # read-only | read-write | custom
+tools:
+  delete_todo:
+    policy: confirm     # allow | deny | confirm
+```
+
+---
+
+## Development
+
+```bash
+# Install dependencies
+npm install
+
+# Build all packages
+npm run build
+
+# Run all tests (32 TS + 12 Python)
+npm run test
+cd packages/sdk-python && python -m pytest -v
+
+# Type-check
+npm run typecheck
+```
+
+---
+
+## Architecture
+
+See [`packages/core/src/types.ts`](packages/core/src/types.ts) for shared schemas and [`packages/gateway/src/policy-engine.ts`](packages/gateway/src/policy-engine.ts) for policy enforcement details.
+
+---
+
+## Contributing
+
+Pull requests are welcome! Please open an issue first for major changes.
+
+## License
+
+MIT © [Sujith8257](https://github.com/Sujith8257)
