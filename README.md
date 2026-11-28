@@ -16,8 +16,9 @@ A standalone, local-first, open-source infrastructure layer that lets any develo
 Client App (TS / Python SDK)
         │  WebSocket /v1/voice/session
         ▼
-Pluggable Voice Runtime          ← OpenAI Realtime, Gemini Live,
+Pluggable Voice Runtime          ← OpenAI Realtime,
         │                           or Modular (Whisper → LLM → TTS)
+        │                           (Gemini Live schema-defined / planned)
         │  POST /tools/call
         ▼
 MCP Gateway & Policy Engine      ← read / write / destructive tags
@@ -37,7 +38,7 @@ Your Application (HTTP API / DB / Functions)
 | [`@voice-infra-mcp/mcp-generator`](packages/mcp-generator) | Repo scanner & MCP server generator |
 | [`@voice-infra-mcp/gateway`](packages/gateway) | Policy engine + Fastify MCP gateway |
 | [`@voice-infra-mcp/voice-runtime`](packages/voice-runtime) | Pluggable voice session server |
-| [`@voice-infra-mcp/cli`](packages/cli) | `voice-mcp` CLI (`init / dev / policy`) |
+| [`@voice-infra-mcp/cli`](packages/cli) | `voice-mcp` CLI (`init / dev / serve / policy`) |
 | [`@voice-infra-mcp/sdk-ts`](packages/sdk-ts) | TypeScript/Node WebSocket client |
 | [`voice-infra-mcp`](packages/sdk-python) | Python async WebSocket client |
 
@@ -52,7 +53,19 @@ npx @voice-infra-mcp/cli init .
 # Edit voice-mcp.config.yaml → point to your LLM/STT/TTS endpoints
 
 # Start the full voice stack (gateway :4101, voice session WS :4100)
-npx @voice-infra-mcp/cli dev
+# Point --target-url (or TARGET_APP_URL) at your running app; set TARGET_APP_TOKEN for Bearer auth
+npx @voice-infra-mcp/cli dev --target-url http://127.0.0.1:3000
+
+# Or start a policy-enforced stdio MCP server for Claude Desktop / Cursor / Antigravity
+npx @voice-infra-mcp/cli serve --target-url http://127.0.0.1:3000
+```
+
+### Try with the Included Todo Example
+
+```bash
+node examples/todo-app/server.mjs
+npx @voice-infra-mcp/cli init examples/todo-app
+npx @voice-infra-mcp/cli dev --dir examples/todo-app --target-url http://127.0.0.1:3000
 ```
 
 ### TypeScript client

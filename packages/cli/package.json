@@ -22,12 +22,14 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
     "@voice-infra-mcp/core": "*",
     "@voice-infra-mcp/gateway": "*",
     "@voice-infra-mcp/mcp-generator": "*",
     "@voice-infra-mcp/voice-runtime": "*",
     "commander": "^13.0.0",
-    "yaml": "^2.7.0"
+    "yaml": "^2.7.0",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
