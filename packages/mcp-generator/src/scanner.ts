@@ -422,7 +422,7 @@ async function collectSourceFiles(dir: string): Promise<string[]> {
       results.push(...(await collectSourceFiles(fullPath)));
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (['.ts', '.js', '.mts', '.mjs', '.cts', '.cjs', '.py'].includes(ext)) {
+      if (['.ts', '.js', '.mts', '.mjs', '.cts', '.cjs', '.py', '.go'].includes(ext)) {
         results.push(fullPath);
       }
     }
@@ -460,17 +460,47 @@ function buildRouteInputSchema(routePath: string, method: HttpMethod): Record<st
   };
 }
 
-function scanSourceContent(filePath: string, content: string): ToolDefinition[] {
+function extractNextAppRouterPath(filePath: string, repoPath: string): string | null {
+  const rel = path.relative(repoPath, filePath).replace(/\\/g, '/');
+  const match = rel.match(/^(?:src\/)?app\/(.+)\/route\.(?:[cm]?[jt]s)$/);
+  if (!match) {
+    return null;
+  }
+  const segments = match[1]
+    .split('/')
+    .filter((seg) => !(seg.startsWith('(') && seg.endsWith(')')))
+    .map((seg) => {
+      const catchAll = seg.match(/^\[\[?\.\.\.([^\]]+)\]\]?$/);
+      if (catchAll) return `:${catchAll[1]}`;
+      const dynamic = seg.match(/^\[([^\]]+)\]$/);
+      if (dynamic) return `:${dynamic[1]}`;
+      return seg;
+    });
+  return `/${segments.join('/')}`;
+}
+
+function normalizeFlaskPath(rawPath: string): string {
+  return rawPath.replace(/<(?:[a-zA-Z_][a-zA-Z0-9_]*:)?([a-zA-Z_][a-zA-Z0-9_]*)>/g, '{$1}');
+}
+
+function scanSourceContent(
+  filePath: string,
+  content: string,
+  repoPath: string = '',
+): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
   const ext = path.extname(filePath).toLowerCase();
 
   if (ext === '.py') {
     const fastApiRegex =
-      /@(?:app|router|api_router)\s*\.\s*(get|post|put|patch|delete|head)\s*\(\s*(['"])([^'"]+)\2/gim;
+      /@(?:app|router|api_router|bp|blueprint)\s*\.\s*(get|post|put|patch|delete|head)\s*\(\s*(['"])([^'"]+)\2/gim;
     for (const match of content.matchAll(fastApiRegex)) {
       const method = match[1].toLowerCase() as HttpMethod;
-      const routePath = match[3];
-      const afterDecorator = content.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 300);
+      const routePath = normalizeFlaskPath(match[3]);
+      const afterDecorator = content.slice(
+        (match.index ?? 0) + match[0].length,
+        (match.index ?? 0) + match[0].length + 300,
+      );
       const defMatch = afterDecorator.match(/(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
       const name = defMatch ? sanitizeToolName(defMatch[1]) : routeToToolName(method, routePath);
 
@@ -485,7 +515,101 @@ function scanSourceContent(filePath: string, content: string): ToolDefinition[] 
         },
       });
     }
+
+    const flaskRouteRegex =
+      /@[a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*route\s*\(\s*(['"])([^'"]+)\1([^)]*)\)/gim;
+    for (const match of content.matchAll(flaskRouteRegex)) {
+      const routePath = normalizeFlaskPath(match[2]);
+      const argsTail = match[3] ?? '';
+      const methodsMatch = argsTail.match(/methods\s*=\s*[\[(]([^\])]+)[\])]/i);
+      const parsedMethods: HttpMethod[] = methodsMatch
+        ? Array.from(methodsMatch[1].matchAll(/['"]([a-zA-Z]+)['"]/g))
+            .map((m) => m[1].toLowerCase() as HttpMethod)
+            .filter((m) => (HTTP_METHODS as readonly string[]).includes(m))
+        : ['get'];
+      const methods = parsedMethods.length > 0 ? parsedMethods : (['get'] as HttpMethod[]);
+
+      const afterDecorator = content.slice(
+        (match.index ?? 0) + match[0].length,
+        (match.index ?? 0) + match[0].length + 300,
+      );
+      const defMatch = afterDecorator.match(/(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
+
+      for (const method of methods) {
+        const name =
+          defMatch && methods.length === 1
+            ? sanitizeToolName(defMatch[1])
+            : routeToToolName(method, routePath);
+        tools.push({
+          name,
+          description: `${method.toUpperCase()} ${routePath}`,
+          riskLevel: classifyMethodRisk(method),
+          inputSchema: buildRouteInputSchema(routePath, method),
+          source: {
+            type: 'custom',
+            endpoint: `${method.toUpperCase()} ${routePath}`,
+          },
+        });
+      }
+    }
+
     return tools;
+  }
+
+  if (ext === '.go') {
+    const goRouterRegex =
+      /\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|Get|Post|Put|Patch|Delete|Head)\s*\(\s*"([^"]+)"/g;
+    for (const match of content.matchAll(goRouterRegex)) {
+      const method = match[1].toLowerCase() as HttpMethod;
+      const routePath = match[2];
+      tools.push({
+        name: routeToToolName(method, routePath),
+        description: `${method.toUpperCase()} ${routePath}`,
+        riskLevel: classifyMethodRisk(method),
+        inputSchema: buildRouteInputSchema(routePath, method),
+        source: {
+          type: 'custom',
+          endpoint: `${method.toUpperCase()} ${routePath}`,
+        },
+      });
+    }
+
+    const goHttpRegex = /\.\s*HandleFunc\s*\(\s*"(?:(GET|POST|PUT|PATCH|DELETE|HEAD)\s+)?([^"]+)"/g;
+    for (const match of content.matchAll(goHttpRegex)) {
+      const method = (match[1] ?? 'GET').toLowerCase() as HttpMethod;
+      const routePath = match[2];
+      tools.push({
+        name: routeToToolName(method, routePath),
+        description: `${method.toUpperCase()} ${routePath}`,
+        riskLevel: classifyMethodRisk(method),
+        inputSchema: buildRouteInputSchema(routePath, method),
+        source: {
+          type: 'custom',
+          endpoint: `${method.toUpperCase()} ${routePath}`,
+        },
+      });
+    }
+
+    return tools;
+  }
+
+  const nextRoutePath = repoPath ? extractNextAppRouterPath(filePath, repoPath) : null;
+  if (nextRoutePath) {
+    const nextExportRegex =
+      /export\s+(?:async\s+function|function|const|let)\s+(GET|POST|PUT|PATCH|DELETE|HEAD)\b/g;
+    for (const match of content.matchAll(nextExportRegex)) {
+      const method = match[1].toLowerCase() as HttpMethod;
+      tools.push({
+        name: routeToToolName(method, nextRoutePath),
+        description: `${method.toUpperCase()} ${nextRoutePath}`,
+        riskLevel: classifyMethodRisk(method),
+        inputSchema: buildRouteInputSchema(nextRoutePath, method),
+        source: {
+          type: 'custom',
+          endpoint: `${method.toUpperCase()} ${nextRoutePath}`,
+        },
+      });
+    }
   }
 
   const jsRouteRegex =
@@ -552,7 +676,7 @@ export async function scanRepository(repoPath: string): Promise<AppManifest> {
   for (const file of sourceFiles) {
     try {
       const content = await fs.readFile(file, 'utf8');
-      routeTools.push(...scanSourceContent(file, content));
+      routeTools.push(...scanSourceContent(file, content, resolvedRoot));
     } catch {
       // Ignore unreadable files
     }

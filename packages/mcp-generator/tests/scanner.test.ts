@@ -235,4 +235,52 @@ def create_item():
     expect(sdkManifest.mcpServers).toHaveLength(1);
     expect(sdkManifest.mcpServers[0].name).toBe('sdk-only-app');
   });
+
+  it('scans Next.js App Router, Flask, and Go routes', async () => {
+    const repo = await makeTempDir('voice-mcp-multi-fw-');
+
+    await fs.mkdir(path.join(repo, 'src', 'app', 'api', 'todos', '[id]'), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, 'src', 'app', 'api', 'todos', '[id]', 'route.ts'),
+      `
+        export async function GET() { return Response.json({}); }
+        export const DELETE = async () => Response.json({});
+      `,
+    );
+
+    await fs.writeFile(
+      path.join(repo, 'app.py'),
+      `
+        from flask import Flask
+        app = Flask(__name__)
+
+        @app.route('/items/<int:item_id>', methods=['GET', 'PATCH'])
+        def handle_item(item_id):
+            return {}
+      `,
+    );
+
+    await fs.writeFile(
+      path.join(repo, 'main.go'),
+      `
+        package main
+        func main() {
+          r.GET("/health", health)
+          r.POST("/orders", createOrder)
+          http.HandleFunc("DELETE /orders/{id}", deleteOrder)
+        }
+      `,
+    );
+
+    const manifest = await scanRepository(repo);
+    const byEndpoint = new Map(manifest.tools.map((t) => [t.source.endpoint, t]));
+
+    expect(byEndpoint.get('GET /api/todos/:id')?.riskLevel).toBe('read');
+    expect(byEndpoint.get('DELETE /api/todos/:id')?.riskLevel).toBe('destructive');
+    expect(byEndpoint.get('GET /items/{item_id}')?.riskLevel).toBe('read');
+    expect(byEndpoint.get('PATCH /items/{item_id}')?.riskLevel).toBe('write');
+    expect(byEndpoint.get('GET /health')?.riskLevel).toBe('read');
+    expect(byEndpoint.get('POST /orders')?.riskLevel).toBe('write');
+    expect(byEndpoint.get('DELETE /orders/{id}')?.riskLevel).toBe('destructive');
+  });
 });
