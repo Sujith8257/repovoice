@@ -318,7 +318,13 @@ export class PolicyEngine {
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line.length > 0)
-        .map((line) => JSON.parse(line) as AuditLogEntry);
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line) as AuditLogEntry];
+          } catch {
+            return [];
+          }
+        });
       if (limit !== undefined && limit > 0) {
         return entries.slice(-limit);
       }
