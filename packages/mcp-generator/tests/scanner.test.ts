@@ -1,0 +1,238 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AppManifestSchema } from '@voice-infra-mcp/core';
+import { scanRepository } from '../src/index.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true }))
+  );
+});
+
+describe('scanRepository', () => {
+  it('scans an Express app and classifies HTTP routes into ToolRiskLevel', async () => {
+    const repo = await makeTempDir('voice-mcp-express-');
+    await fs.writeFile(
+      path.join(repo, 'package.json'),
+      JSON.stringify({ name: 'express-demo', version: '1.2.0', dependencies: { express: '^4.19.0' } })
+    );
+    await fs.mkdir(path.join(repo, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, 'src', 'app.ts'),
+      `
+        import express from 'express';
+        const app = express();
+        app.get('/users/:id', (_req, res) => res.json({}));
+        app.post('/users', (_req, res) => res.json({}));
+        app.patch('/users/:id', (_req, res) => res.json({}));
+        app.delete('/users/:id', (_req, res) => res.status(204).end());
+      `
+    );
+
+    const manifest = await scanRepository(repo);
+    expect(() => AppManifestSchema.parse(manifest)).not.toThrow();
+    expect(manifest.name).toBe('express-demo');
+    expect(manifest.version).toBe('1.2.0');
+    expect(manifest.mcpServers).toEqual([]);
+
+    const byEndpoint = new Map(manifest.tools.map((t) => [t.source.endpoint, t]));
+    expect(byEndpoint.get('GET /users/:id')?.riskLevel).toBe('read');
+    expect(byEndpoint.get('POST /users')?.riskLevel).toBe('write');
+    expect(byEndpoint.get('PATCH /users/:id')?.riskLevel).toBe('write');
+    expect(byEndpoint.get('DELETE /users/:id')?.riskLevel).toBe('destructive');
+
+    const getUser = byEndpoint.get('GET /users/:id');
+    expect(getUser?.inputSchema).toMatchObject({
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+      },
+      required: ['id'],
+    });
+  });
+
+  it('parses OpenAPI JSON specs with parameters, requestBody, and $ref', async () => {
+    const repo = await makeTempDir('voice-mcp-openapi-');
+    const spec = {
+      openapi: '3.0.3',
+      info: { title: 'Orders API', version: '1.0.0', description: 'Order service' },
+      components: {
+        schemas: {
+          CreateOrder: {
+            type: 'object',
+            required: ['sku'],
+            properties: {
+              sku: { type: 'string', description: 'Product SKU' },
+              quantity: { type: 'integer' },
+            },
+          },
+        },
+      },
+      paths: {
+        '/orders/{orderId}': {
+          get: {
+            operationId: 'getOrder',
+            summary: 'Fetch an order by ID',
+            parameters: [
+              { name: 'orderId', in: 'path', required: true, schema: { type: 'string' } },
+            ],
+          },
+          delete: {
+            operationId: 'cancelOrder',
+            summary: 'Cancel an order',
+            parameters: [
+              { name: 'orderId', in: 'path', required: true, schema: { type: 'string' } },
+            ],
+          },
+        },
+        '/orders': {
+          post: {
+            operationId: 'createOrder',
+            summary: 'Create a new order',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/CreateOrder' },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    await fs.writeFile(path.join(repo, 'openapi.json'), JSON.stringify(spec, null, 2));
+
+    const manifest = await scanRepository(repo);
+    expect(manifest.description).toBe('Order service');
+    expect(manifest.tools).toHaveLength(3);
+
+    const getOrder = manifest.tools.find((t) => t.name === 'getOrder');
+    expect(getOrder?.riskLevel).toBe('read');
+    expect(getOrder?.source.type).toBe('openapi');
+    expect(getOrder?.inputSchema).toMatchObject({
+      type: 'object',
+      properties: { orderId: { type: 'string' } },
+      required: ['orderId'],
+    });
+
+    const createOrder = manifest.tools.find((t) => t.name === 'createOrder');
+    expect(createOrder?.riskLevel).toBe('write');
+    expect(createOrder?.inputSchema).toMatchObject({
+      type: 'object',
+      properties: {
+        sku: { type: 'string', description: 'Product SKU' },
+        quantity: { type: 'integer' },
+      },
+      required: ['sku'],
+    });
+
+    const cancelOrder = manifest.tools.find((t) => t.name === 'cancelOrder');
+    expect(cancelOrder?.riskLevel).toBe('destructive');
+  });
+
+  it('parses basic YAML OpenAPI specs and FastAPI decorators', async () => {
+    const repo = await makeTempDir('voice-mcp-fastapi-');
+    await fs.writeFile(
+      path.join(repo, 'openapi.yaml'),
+      `openapi: "3.0.0"
+info:
+  title: Inventory
+  version: "0.1.0"
+paths:
+  /health:
+    head:
+      operationId: headHealth
+      summary: Health check
+`
+    );
+    await fs.writeFile(
+      path.join(repo, 'main.py'),
+      `
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/items/{item_id}")
+async def read_item(item_id: str):
+    return {"item_id": item_id}
+
+@app.post("/items")
+def create_item():
+    return {}
+`
+    );
+
+    const manifest = await scanRepository(repo);
+    const headHealth = manifest.tools.find((t) => t.name === 'headHealth');
+    expect(headHealth?.riskLevel).toBe('read');
+
+    const readItem = manifest.tools.find((t) => t.name === 'read_item');
+    expect(readItem?.riskLevel).toBe('read');
+    expect(readItem?.source.endpoint).toBe('GET /items/{item_id}');
+
+    const createItem = manifest.tools.find((t) => t.name === 'create_item');
+    expect(createItem?.riskLevel).toBe('write');
+  });
+
+  it('detects existing MCP configs and package.json SDK dependencies', async () => {
+    const repo = await makeTempDir('voice-mcp-existing-');
+    await fs.writeFile(
+      path.join(repo, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          billing: {
+            command: 'node',
+            args: ['dist/mcp.js'],
+          },
+        },
+      })
+    );
+    await fs.mkdir(path.join(repo, '.cursor'), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, '.cursor', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          remoteDocs: {
+            url: 'https://example.com/mcp',
+          },
+        },
+      })
+    );
+
+    const manifest = await scanRepository(repo);
+    expect(manifest.mcpServers).toHaveLength(2);
+    expect(manifest.mcpServers[0]).toMatchObject({
+      name: 'billing',
+      transport: 'stdio',
+      command: 'node',
+      args: ['dist/mcp.js'],
+    });
+    expect(manifest.mcpServers[1]).toMatchObject({
+      name: 'remoteDocs',
+      transport: 'streamable-http',
+      url: 'https://example.com/mcp',
+    });
+
+    const sdkRepo = await makeTempDir('voice-mcp-sdk-dep-');
+    await fs.writeFile(
+      path.join(sdkRepo, 'package.json'),
+      JSON.stringify({
+        name: 'sdk-only-app',
+        dependencies: { '@modelcontextprotocol/sdk': '^1.12.0' },
+      })
+    );
+    const sdkManifest = await scanRepository(sdkRepo);
+    expect(sdkManifest.mcpServers).toHaveLength(1);
+    expect(sdkManifest.mcpServers[0].name).toBe('sdk-only-app');
+  });
+});
