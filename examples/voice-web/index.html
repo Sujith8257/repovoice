@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>repovoice — Voice Agent Test Client</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        max-width: 760px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        background: #0f172a;
+        color: #e2e8f0;
+      }
+      h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+      .sub { color: #94a3b8; margin-bottom: 1.25rem; font-size: 0.9rem; }
+      .row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
+      input {
+        flex: 1;
+        min-width: 220px;
+        padding: 0.55rem 0.75rem;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+      }
+      button {
+        padding: 0.55rem 1rem;
+        border-radius: 6px;
+        border: none;
+        cursor: pointer;
+        font-weight: 600;
+        background: #3b82f6;
+        color: white;
+      }
+      button.secondary { background: #475569; }
+      button.danger { background: #ef4444; }
+      button.success { background: #22c55e; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      #status { font-size: 0.85rem; color: #38bdf8; margin-bottom: 0.75rem; }
+      #confirmBox {
+        display: none;
+        padding: 0.9rem;
+        margin-bottom: 0.9rem;
+        border-radius: 8px;
+        border: 1px solid #f59e0b;
+        background: #451a03;
+      }
+      #log {
+        background: #020617;
+        border: 1px solid #1e293b;
+        border-radius: 8px;
+        padding: 0.9rem;
+        height: 360px;
+        overflow-y: auto;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 0.85rem;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>repovoice — Live Voice Client</h1>
+    <div class="sub">Connects to <code>ws://127.0.0.1:4100/v1/voice/session</code> (ElevenLabs / OpenAI Realtime / Modular).</div>
+
+    <div class="row">
+      <input id="wsUrl" value="ws://127.0.0.1:4100/v1/voice/session" />
+      <button id="connectBtn">Connect</button>
+      <button id="micBtn" class="secondary" disabled>Start Mic</button>
+    </div>
+
+    <div class="row">
+      <input id="textInput" placeholder="Or type a message (e.g., List all todos)..." disabled />
+      <button id="sendBtn" disabled>Send</button>
+    </div>
+
+    <div id="status">Disconnected</div>
+
+    <div id="confirmBox">
+      <div id="confirmText" style="margin-bottom: 0.5rem;"></div>
+      <div class="row" style="margin-bottom: 0;">
+        <button id="approveBtn" class="success">Approve</button>
+        <button id="denyBtn" class="danger">Deny</button>
+      </div>
+    </div>
+
+    <div id="log"></div>
+
+    <script>
+      const wsUrlInput = document.getElementById('wsUrl');
+      const connectBtn = document.getElementById('connectBtn');
+      const micBtn = document.getElementById('micBtn');
+      const textInput = document.getElementById('textInput');
+      const sendBtn = document.getElementById('sendBtn');
+      const statusEl = document.getElementById('status');
+      const logEl = document.getElementById('log');
+      const confirmBox = document.getElementById('confirmBox');
+      const confirmText = document.getElementById('confirmText');
+      const approveBtn = document.getElementById('approveBtn');
+      const denyBtn = document.getElementById('denyBtn');
+
+      let ws = null;
+      let audioCtx = null;
+      let micStream = null;
+      let processor = null;
+      let isMicActive = false;
+      let pendingConfirm = null;
+      let nextPlayTime = 0;
+
+      function log(line) {
+        logEl.textContent += `[${new Date().toLocaleTimeString()}] ${line}\n`;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function bytesToBase64(bytes) {
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
+      }
+
+      function base64ToBytes(b64) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      }
+
+      function ensureAudioContext() {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        }
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        return audioCtx;
+      }
+
+      async function playAudio(base64, format) {
+        const ctx = ensureAudioContext();
+        const bytes = base64ToBytes(base64);
+
+        if (format === 'mp3') {
+          const buf = await ctx.decodeAudioData(bytes.buffer.slice(0));
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          src.start();
+          return;
+        }
+
+        // Default: PCM16 mono @ 16kHz
+        const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+        const floatData = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) floatData[i] = pcm[i] / 32768;
+
+        const audioBuffer = ctx.createBuffer(1, floatData.length, 16000);
+        audioBuffer.copyToChannel(floatData, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(ctx.destination);
+        const now = ctx.currentTime;
+        nextPlayTime = Math.max(now, nextPlayTime);
+        src.start(nextPlayTime);
+        nextPlayTime += audioBuffer.duration;
+      }
+
+      connectBtn.onclick = () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+          return;
+        }
+        ensureAudioContext();
+        ws = new WebSocket(wsUrlInput.value.trim());
+        statusEl.textContent = 'Connecting...';
+
+        ws.onopen = () => {
+          statusEl.textContent = 'Connected';
+          connectBtn.textContent = 'Disconnect';
+          micBtn.disabled = false;
+          textInput.disabled = false;
+          sendBtn.disabled = false;
+          log('Connected to voice session.');
+        };
+
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'transcript') {
+            log(`${msg.role}: ${msg.text}`);
+          } else if (msg.type === 'tool_call') {
+            log(`tool_call -> ${msg.tool}(${JSON.stringify(msg.arguments)})`);
+          } else if (msg.type === 'audio' && msg.audio) {
+            void playAudio(msg.audio, msg.format || 'pcm16');
+          } else if (msg.type === 'confirmation_required') {
+            pendingConfirm = msg;
+            confirmText.textContent = `Confirm "${msg.tool}" (${msg.riskLevel}) with args ${JSON.stringify(msg.arguments)}?`;
+            confirmBox.style.display = 'block';
+          } else if (msg.type === 'error') {
+            log(`ERROR: ${msg.message}`);
+          }
+        };
+
+        ws.onclose = () => {
+          statusEl.textContent = 'Disconnected';
+          connectBtn.textContent = 'Connect';
+          micBtn.disabled = true;
+          textInput.disabled = true;
+          sendBtn.disabled = true;
+          stopMic();
+          log('Disconnected.');
+        };
+      };
+
+      function sendText() {
+        const text = textInput.value.trim();
+        if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: 'text', text }));
+        textInput.value = '';
+      }
+
+      sendBtn.onclick = sendText;
+      textInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') sendText();
+      });
+
+      function respondConfirmation(approved) {
+        if (!pendingConfirm || !ws) return;
+        ws.send(JSON.stringify({
+          type: 'confirm',
+          callId: pendingConfirm.callId,
+          confirmationToken: pendingConfirm.confirmationToken,
+          approved,
+        }));
+        log(`Confirmation ${approved ? 'APPROVED' : 'DENIED'} for ${pendingConfirm.tool}`);
+        pendingConfirm = null;
+        confirmBox.style.display = 'none';
+      }
+
+      approveBtn.onclick = () => respondConfirmation(true);
+      denyBtn.onclick = () => respondConfirmation(false);
+
+      function stopMic() {
+        isMicActive = false;
+        micBtn.textContent = 'Start Mic';
+        micBtn.className = 'secondary';
+        if (processor) { processor.disconnect(); processor = null; }
+        if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+      }
+
+      micBtn.onclick = async () => {
+        if (isMicActive) {
+          stopMic();
+          return;
+        }
+        const ctx = ensureAudioContext();
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const source = ctx.createMediaStreamSource(micStream);
+        processor = ctx.createScriptProcessor(4096, 1, 1);
+        processor.onaudioprocess = (e) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const input = e.inputBuffer.getChannelData(0);
+          const pcm16 = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const s = Math.max(-1, Math.min(1, input[i]));
+            pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          ws.send(JSON.stringify({
+            type: 'audio',
+            audio: bytesToBase64(new Uint8Array(pcm16.buffer)),
+          }));
+        };
+        source.connect(processor);
+        processor.connect(ctx.destination);
+        isMicActive = true;
+        micBtn.textContent = 'Stop Mic';
+        micBtn.className = 'danger';
+        log('Microphone streaming started (16kHz PCM16).');
+      };
+    </script>
+  </body>
+</html>

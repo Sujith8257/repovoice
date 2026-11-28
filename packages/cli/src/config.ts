@@ -14,7 +14,11 @@ export const POLICY_FILENAME = 'voice-mcp.policy.yaml';
 export const CONFIG_FILENAME = 'voice-mcp.config.yaml';
 export const MANIFEST_REL_PATH = join('.voice-mcp', 'manifest.json');
 
-export type ConfigTemplate = 'modular' | 'openai-realtime';
+export type ConfigTemplate =
+  | 'modular'
+  | 'openai-realtime'
+  | 'groq-elevenlabs'
+  | 'elevenlabs';
 
 export function createDefaultPolicy(): PolicyConfig {
   return {
@@ -31,6 +35,31 @@ export function createConfigTemplate(
       provider: 'openai-realtime',
       model: 'gpt-4o-realtime-preview',
       voice: 'alloy',
+    };
+  }
+
+  if (template === 'elevenlabs') {
+    return {
+      provider: 'elevenlabs',
+    };
+  }
+
+  if (template === 'groq-elevenlabs') {
+    return {
+      provider: 'modular',
+      stt: {
+        provider: 'groq',
+        model: 'whisper-large-v3-turbo',
+      },
+      llm: {
+        provider: 'groq',
+        model: 'llama-3.3-70b-versatile',
+      },
+      tts: {
+        provider: 'elevenlabs',
+        model: 'eleven_multilingual_v2',
+        voice: 'JBFqnCBsd6RMkjVDRZzb',
+      },
     };
   }
 

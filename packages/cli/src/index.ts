@@ -38,7 +38,7 @@ export function createProgram(): Command {
     .description('Scan repository, generate MCP server, and write policy/config files')
     .option(
       '-t, --template <template>',
-      'Voice provider template (modular | openai-realtime)',
+      'Voice provider template (modular | openai-realtime | groq-elevenlabs | elevenlabs)',
       'modular',
     )
     .action(async (dir: string | undefined, opts: { template: ConfigTemplate }) => {

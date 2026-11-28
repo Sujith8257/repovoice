@@ -77,7 +77,31 @@ function resolveTtsBaseUrl(tts: TtsConfig & ModularEndpointOptions): string {
   if (tts.baseUrl) {
     return normalizeBaseUrl(tts.baseUrl);
   }
+  if (tts.provider === 'elevenlabs') {
+    return 'https://api.elevenlabs.io';
+  }
   return 'https://api.openai.com';
+}
+
+function resolveSttApiKey(stt: SttConfig): string | undefined {
+  if (stt.apiKey) return stt.apiKey;
+  if (stt.provider === 'groq') return process.env.GROQ_API_KEY;
+  if (stt.provider === 'openai') return process.env.OPENAI_API_KEY;
+  return undefined;
+}
+
+function resolveLlmApiKey(llm: LlmConfig): string | undefined {
+  if (llm.apiKey) return llm.apiKey;
+  if (llm.provider === 'groq') return process.env.GROQ_API_KEY;
+  if (llm.provider === 'openai') return process.env.OPENAI_API_KEY;
+  return undefined;
+}
+
+function resolveTtsApiKey(tts: TtsConfig): string | undefined {
+  if (tts.apiKey) return tts.apiKey;
+  if (tts.provider === 'elevenlabs') return process.env.ELEVENLABS_API_KEY;
+  if (tts.provider === 'openai') return process.env.OPENAI_API_KEY;
+  return undefined;
 }
 
 function safeParseJson(raw: string): Record<string, unknown> {
@@ -135,8 +159,9 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
     }
 
     const headers: Record<string, string> = {};
-    if (this.options.stt.apiKey) {
-      headers.Authorization = `Bearer ${this.options.stt.apiKey}`;
+    const sttApiKey = resolveSttApiKey(this.options.stt);
+    if (sttApiKey) {
+      headers.Authorization = `Bearer ${sttApiKey}`;
     }
 
     const response = await this.fetchImpl(`${sttBaseUrl}/v1/audio/transcriptions`, {
@@ -201,8 +226,9 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (this.options.llm.apiKey) {
-      headers.Authorization = `Bearer ${this.options.llm.apiKey}`;
+    const llmApiKey = resolveLlmApiKey(this.options.llm);
+    if (llmApiKey) {
+      headers.Authorization = `Bearer ${llmApiKey}`;
     }
 
     const payload: Record<string, unknown> = {
@@ -276,22 +302,48 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
 
   private async synthesizeSpeech(text: string): Promise<void> {
     const ttsBaseUrl = resolveTtsBaseUrl(this.options.tts);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.options.tts.apiKey) {
-      headers.Authorization = `Bearer ${this.options.tts.apiKey}`;
-    }
+    const ttsApiKey = resolveTtsApiKey(this.options.tts);
 
-    const response = await this.fetchImpl(`${ttsBaseUrl}/v1/audio/speech`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: this.options.tts.model ?? 'tts-1',
-        input: text,
-        voice: this.options.tts.voice ?? 'alloy',
-      }),
-    });
+    let response: Response;
+    if (this.options.tts.provider === 'elevenlabs') {
+      const voiceId = this.options.tts.voice ?? 'JBFqnCBsd6RMkjVDRZzb';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg',
+      };
+      if (ttsApiKey) {
+        headers['xi-api-key'] = ttsApiKey;
+      }
+
+      response = await this.fetchImpl(
+        `${ttsBaseUrl}/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            text,
+            model_id: this.options.tts.model ?? 'eleven_multilingual_v2',
+          }),
+        },
+      );
+    } else {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (ttsApiKey) {
+        headers.Authorization = `Bearer ${ttsApiKey}`;
+      }
+
+      response = await this.fetchImpl(`${ttsBaseUrl}/v1/audio/speech`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: this.options.tts.model ?? 'tts-1',
+          input: text,
+          voice: this.options.tts.voice ?? 'alloy',
+        }),
+      });
+    }
 
     if (!response.ok) {
       const body = await response.text();
