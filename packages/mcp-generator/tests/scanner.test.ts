@@ -283,4 +283,108 @@ def create_item():
     expect(byEndpoint.get('POST /orders')?.riskLevel).toBe('write');
     expect(byEndpoint.get('DELETE /orders/{id}')?.riskLevel).toBe('destructive');
   });
+
+  it('handles RFC 6901 $ref, circular refs, allOf, Swagger 2.0, comments, Next.js root/slots, Flask nested parens, Express prefixes, and Python MCP', async () => {
+    const repo = await makeTempDir('voice-mcp-edge-');
+
+    await fs.writeFile(path.join(repo, 'requirements.txt'), 'mcp>=1.0.0\nflask\n');
+    await fs.writeFile(
+      path.join(repo, 'swagger.json'),
+      JSON.stringify({
+        swagger: '2.0',
+        basePath: '/v2',
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItemV2',
+              parameters: [
+                {
+                  name: 'body',
+                  in: 'body',
+                  required: true,
+                  schema: { $ref: '#/definitions/Item~1Input' },
+                },
+              ],
+            },
+          },
+          '/nodes': {
+            get: {
+              operationId: 'getNodes',
+              parameters: [
+                { name: 'filter', in: 'query', schema: { $ref: '#/definitions/Node' } },
+              ],
+            },
+          },
+        },
+        definitions: {
+          'Item/Input': {
+            allOf: [
+              { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] },
+              { type: 'object', properties: { name: { type: 'string' } } },
+            ],
+          },
+          Node: {
+            type: 'object',
+            properties: {
+              child: { $ref: '#/definitions/Node' },
+            },
+          },
+        },
+      })
+    );
+
+    await fs.mkdir(path.join(repo, 'app', '@modal'), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, 'app', 'route.ts'),
+      `export async function GET() { return Response.json({}); }\n`
+    );
+    await fs.writeFile(
+      path.join(repo, 'app', '@modal', 'route.ts'),
+      `export async function POST() { return Response.json({}); }\n`
+    );
+
+    await fs.writeFile(
+      path.join(repo, 'app.py'),
+      `
+# @app.get("/ignored-comment")
+"""
+@app.post("/ignored-docstring")
+"""
+@app.route("/nested", methods=tuple(["PUT"]))
+def update_nested():
+    pass
+`
+    );
+
+    await fs.writeFile(
+      path.join(repo, 'express.ts'),
+      `
+// app.get('/ignored', () => {})
+app.use('/api/v1', router);
+router.get('/health', () => {});
+`
+    );
+
+    await fs.mkdir(path.join(repo, 'vendor'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'vendor', 'lib.go'), `r.GET("/vendor-ignored", h)`);
+    await fs.writeFile(path.join(repo, 'express.test.ts'), `app.get('/test-ignored', () => {})`);
+
+    const manifest = await scanRepository(repo);
+
+    expect(manifest.mcpServers[0]).toMatchObject({
+      transport: 'stdio',
+      command: 'python',
+    });
+
+    const createItemV2 = manifest.tools.find((t) => t.name === 'createItemV2');
+    expect(createItemV2?.source.endpoint).toBe('POST /v2/items');
+    expect(createItemV2?.inputSchema.properties).toHaveProperty('id');
+    expect(createItemV2?.inputSchema.properties).toHaveProperty('name');
+
+    expect(manifest.tools.some((t) => t.name === 'getNodes')).toBe(true);
+    expect(manifest.tools.some((t) => t.source.endpoint === 'GET /')).toBe(true);
+    expect(manifest.tools.some((t) => t.source.endpoint === 'PUT /nested')).toBe(true);
+    expect(manifest.tools.some((t) => t.source.endpoint === 'GET /api/v1/health')).toBe(true);
+    expect(manifest.tools.some((t) => t.source.endpoint?.includes('ignored'))).toBe(false);
+  });
 });

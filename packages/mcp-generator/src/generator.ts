@@ -14,16 +14,39 @@ function jsonSchemaPropertyToZod(
   const rawType = propSchema.type;
   let zodExpr = 'z.unknown()';
 
-  if (rawType === 'string') {
+  if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
+    const enumVals = propSchema.enum;
+    if (enumVals.every((v): v is string => typeof v === 'string')) {
+      zodExpr = `z.enum([${enumVals.map((v) => JSON.stringify(v)).join(', ')}])`;
+    } else if (enumVals.length === 1) {
+      zodExpr = `z.literal(${JSON.stringify(enumVals[0])})`;
+    } else {
+      zodExpr = `z.union([${enumVals.map((v) => `z.literal(${JSON.stringify(v)})`).join(', ')}])`;
+    }
+  } else if (rawType === 'string') {
     zodExpr = 'z.string()';
-  } else if (rawType === 'number' || rawType === 'integer') {
+  } else if (rawType === 'integer') {
+    zodExpr = 'z.number().int()';
+  } else if (rawType === 'number') {
     zodExpr = 'z.number()';
   } else if (rawType === 'boolean') {
     zodExpr = 'z.boolean()';
   } else if (rawType === 'array') {
-    zodExpr = 'z.array(z.unknown())';
+    const items =
+      propSchema.items && typeof propSchema.items === 'object' && !Array.isArray(propSchema.items)
+        ? jsonSchemaPropertyToZod(propSchema.items as Record<string, unknown>, true)
+        : 'z.unknown()';
+    zodExpr = `z.array(${items})`;
   } else if (rawType === 'object') {
-    zodExpr = 'z.record(z.string(), z.unknown())';
+    if (
+      propSchema.properties &&
+      typeof propSchema.properties === 'object' &&
+      !Array.isArray(propSchema.properties)
+    ) {
+      zodExpr = `z.object(${buildZodShapeLiteral(propSchema)})`;
+    } else {
+      zodExpr = 'z.record(z.string(), z.unknown())';
+    }
   }
 
   if (typeof propSchema.description === 'string' && propSchema.description.trim()) {
@@ -55,7 +78,10 @@ function buildZodShapeLiteral(inputSchema: Record<string, unknown>): string {
       rawProp && typeof rawProp === 'object' && !Array.isArray(rawProp)
         ? (rawProp as Record<string, unknown>)
         : {};
-    const safeKey = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+    const safeKey =
+      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) && key !== '__proto__'
+        ? key
+        : JSON.stringify(key);
     return `      ${safeKey}: ${jsonSchemaPropertyToZod(propObj, requiredSet.has(key))}`;
   });
 
@@ -95,40 +121,59 @@ function renderToolRegistration(tool: ToolDefinition, serverVar: string): string
     async (args) => {
       const params = (args ?? {}) as Record<string, unknown>;
       const pathParamKeys = new Set<string>();
-      const resolvedPath = ${JSON.stringify(routePath)}.replace(
-        /(?::([a-zA-Z0-9_]+)|\\{([a-zA-Z0-9_]+)\\})/g,
-        (_match, colonKey: string | undefined, braceKey: string | undefined) => {
-          const key = colonKey ?? braceKey ?? '';
-          pathParamKeys.add(key);
-          const value = params[key];
-          return encodeURIComponent(value !== undefined ? String(value) : '');
-        }
-      );
-
-      const url = new URL(resolvedPath, TARGET_APP_URL);
-      const remaining: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(params)) {
-        if (!pathParamKeys.has(key) && value !== undefined) {
-          remaining[key] = value;
-        }
-      }
-
-      const method = ${JSON.stringify(method)};
-      const hasBody = method !== 'GET' && method !== 'HEAD';
-      if (!hasBody) {
-        for (const [key, value] of Object.entries(remaining)) {
-          url.searchParams.set(key, String(value));
-        }
-      }
-
-      const bodyPayload =
-        hasBody && 'body' in remaining && Object.keys(remaining).length === 1
-          ? remaining.body
-          : remaining;
-
       try {
+        const resolvedPath = ${JSON.stringify(routePath)}.replace(
+          /(?::([a-zA-Z0-9_]+)|\\{([a-zA-Z0-9_]+)\\})/g,
+          (_match, colonKey: string | undefined, braceKey: string | undefined) => {
+            const key = colonKey ?? braceKey ?? '';
+            pathParamKeys.add(key);
+            const value = params[key];
+            if (value === undefined || value === null || String(value) === '') {
+              throw new Error(\`Missing required path parameter: \${key}\`);
+            }
+            const strVal = String(value);
+            if (strVal === '.' || strVal === '..' || strVal.includes('/') || strVal.includes('\\\\')) {
+              throw new Error(\`Invalid path parameter "\${key}": path traversal is not allowed\`);
+            }
+            return encodeURIComponent(strVal);
+          }
+        );
+
+        if (resolvedPath.startsWith('//')) {
+          throw new Error('Invalid route path: protocol-relative URLs are not allowed');
+        }
+
+        const baseUrl = new URL(TARGET_APP_URL);
+        const basePath = baseUrl.pathname.replace(/\\/+$/, '');
+        const relPath = resolvedPath.startsWith('/') ? resolvedPath : \`/\${resolvedPath}\`;
+        const url = new URL(\`\${basePath}\${relPath}\`, baseUrl.origin);
+        if (url.origin !== baseUrl.origin) {
+          throw new Error('Invalid route path: cross-origin requests are not allowed');
+        }
+
+        const remaining: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(params)) {
+          if (!pathParamKeys.has(key) && value !== undefined) {
+            remaining[key] = value;
+          }
+        }
+
+        const method = ${JSON.stringify(method)};
+        const hasBody = method !== 'GET' && method !== 'HEAD';
+        if (!hasBody) {
+          for (const [key, value] of Object.entries(remaining)) {
+            url.searchParams.set(key, String(value));
+          }
+        }
+
+        const hasPayload = hasBody && Object.keys(remaining).length > 0;
+        const bodyPayload =
+          hasPayload && 'body' in remaining && Object.keys(remaining).length === 1
+            ? remaining.body
+            : remaining;
+
         const headers: Record<string, string> = {};
-        if (hasBody) {
+        if (hasPayload) {
           headers['content-type'] = 'application/json';
         }
         if (TARGET_APP_TOKEN) {
@@ -137,7 +182,8 @@ function renderToolRegistration(tool: ToolDefinition, serverVar: string): string
         const response = await fetch(url.toString(), {
           method,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
-          body: hasBody && Object.keys(remaining).length > 0 ? JSON.stringify(bodyPayload) : undefined,
+          body: hasPayload ? JSON.stringify(bodyPayload) : undefined,
+          signal: AbortSignal.timeout(30_000),
         });
         const text = await response.text();
         return {
@@ -164,11 +210,13 @@ function renderGeneratedServer(manifest: AppManifest): string {
     .map((tool) => renderToolRegistration(tool, 'server'))
     .join('\n\n');
 
-  return `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+  return `import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 
-const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://localhost:3000';
+const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://127.0.0.1:3000';
 const TARGET_APP_TOKEN = process.env.TARGET_APP_TOKEN;
 
 export function createMcpServer(): McpServer {
@@ -188,10 +236,18 @@ async function main(): Promise<void> {
   await server.connect(transport);
 }
 
-main().catch((err) => {
-  console.error('MCP server failed:', err);
-  process.exit(1);
-});
+const isEntrypoint =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error('MCP server failed:', err);
+    process.exit(1);
+  });
+}
 `;
 }
 
@@ -207,7 +263,7 @@ function renderUpgradeAugment(manifest: AppManifest): string {
   return `import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
-const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://localhost:3000';
+const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://127.0.0.1:3000';
 const TARGET_APP_TOKEN = process.env.TARGET_APP_TOKEN;
 
 export const existingMcpServers = ${JSON.stringify(manifest.mcpServers, null, 2)} as const;

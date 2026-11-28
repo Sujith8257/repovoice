@@ -19,6 +19,9 @@ const IGNORED_DIRS = new Set([
   '.venv',
   'venv',
   'coverage',
+  'vendor',
+  'target',
+  '__tests__',
 ]);
 
 const HTTP_METHODS = ['get', 'head', 'post', 'put', 'patch', 'delete'] as const;
@@ -87,6 +90,7 @@ interface PackageMetadata {
   version: string;
   description?: string;
   hasMcpDependency: boolean;
+  isPython?: boolean;
   mainEntry?: string;
 }
 
@@ -131,6 +135,7 @@ async function readPackageMetadata(repoPath: string): Promise<PackageMetadata> {
     name: fallbackName,
     version: '0.1.0',
     hasMcpDependency: hasPythonMcp,
+    isPython: hasPythonMcp,
   };
 }
 
@@ -211,12 +216,21 @@ async function detectMcpServers(
   }
 
   if (servers.length === 0 && pkgMeta.hasMcpDependency) {
-    servers.push({
-      name: pkgMeta.name,
-      transport: 'stdio',
-      command: 'node',
-      args: [pkgMeta.mainEntry ?? 'dist/index.js'],
-    });
+    if (pkgMeta.isPython) {
+      servers.push({
+        name: pkgMeta.name,
+        transport: 'stdio',
+        command: 'python',
+        args: ['-m', pkgMeta.name.replace(/-/g, '_')],
+      });
+    } else {
+      servers.push({
+        name: pkgMeta.name,
+        transport: 'stdio',
+        command: 'node',
+        args: [pkgMeta.mainEntry ?? 'dist/index.js'],
+      });
+    }
   }
 
   return servers;
@@ -224,26 +238,100 @@ async function detectMcpServers(
 
 function resolveRef(
   schema: Record<string, unknown>,
-  spec: Record<string, unknown>
+  spec: Record<string, unknown>,
+  seen: Set<string> = new Set()
 ): Record<string, unknown> {
+  let target = schema;
+  let activeSeen = seen;
   const ref = schema.$ref;
-  if (typeof ref !== 'string' || !ref.startsWith('#/')) {
-    return schema;
-  }
-
-  const parts = ref.slice(2).split('/');
-  let current: unknown = spec;
-  for (const part of parts) {
-    if (current && typeof current === 'object' && !Array.isArray(current)) {
-      current = (current as Record<string, unknown>)[part];
-    } else {
+  if (typeof ref === 'string' && ref.startsWith('#/')) {
+    if (seen.has(ref)) {
       return schema;
+    }
+    const parts = ref
+      .slice(2)
+      .split('/')
+      .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+    let current: unknown = spec;
+    let found = true;
+    for (const part of parts) {
+      if (current && typeof current === 'object' && !Array.isArray(current) && Object.hasOwn(current, part)) {
+        current = (current as Record<string, unknown>)[part];
+      } else {
+        found = false;
+        break;
+      }
+    }
+    if (found && current && typeof current === 'object' && !Array.isArray(current)) {
+      activeSeen = new Set(seen);
+      activeSeen.add(ref);
+      target = resolveRef(current as Record<string, unknown>, spec, activeSeen);
     }
   }
 
-  return current && typeof current === 'object' && !Array.isArray(current)
-    ? (current as Record<string, unknown>)
-    : schema;
+  const result: Record<string, unknown> = { ...target };
+
+  if (target.allOf && Array.isArray(target.allOf)) {
+    const mergedProps: Record<string, unknown> = {};
+    const mergedRequired: string[] = [];
+    for (const sub of target.allOf) {
+      if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+        const resolvedSub = resolveRef(sub as Record<string, unknown>, spec, activeSeen);
+        if (resolvedSub.properties && typeof resolvedSub.properties === 'object' && !Array.isArray(resolvedSub.properties)) {
+          Object.assign(mergedProps, resolvedSub.properties);
+        }
+        if (Array.isArray(resolvedSub.required)) {
+          for (const r of resolvedSub.required) {
+            if (typeof r === 'string' && !mergedRequired.includes(r)) {
+              mergedRequired.push(r);
+            }
+          }
+        }
+      }
+    }
+    if (Object.keys(mergedProps).length > 0) {
+      result.type = result.type ?? 'object';
+      result.properties = {
+        ...(result.properties && typeof result.properties === 'object' && !Array.isArray(result.properties)
+          ? (result.properties as Record<string, unknown>)
+          : {}),
+        ...mergedProps,
+      };
+    }
+    if (mergedRequired.length > 0) {
+      const existingReq = Array.isArray(result.required)
+        ? result.required.filter((r): r is string => typeof r === 'string')
+        : [];
+      result.required = Array.from(new Set([...existingReq, ...mergedRequired]));
+    }
+  }
+
+  for (const key of ['oneOf', 'anyOf'] as const) {
+    if (Array.isArray(target[key])) {
+      result[key] = (target[key] as unknown[]).map((sub) =>
+        sub && typeof sub === 'object' && !Array.isArray(sub)
+          ? resolveRef(sub as Record<string, unknown>, spec, activeSeen)
+          : sub
+      );
+    }
+  }
+
+  if (target.items && typeof target.items === 'object' && !Array.isArray(target.items)) {
+    result.items = resolveRef(target.items as Record<string, unknown>, spec, activeSeen);
+  }
+
+  if (target.properties && typeof target.properties === 'object' && !Array.isArray(target.properties)) {
+    const resolvedProps: Record<string, unknown> = {};
+    for (const [propKey, propVal] of Object.entries(target.properties as Record<string, unknown>)) {
+      resolvedProps[propKey] =
+        propVal && typeof propVal === 'object' && !Array.isArray(propVal)
+          ? resolveRef(propVal as Record<string, unknown>, spec, activeSeen)
+          : propVal;
+    }
+    result.properties = resolvedProps;
+  }
+
+  return result;
 }
 
 function buildOpenApiInputSchema(
@@ -269,6 +357,36 @@ function buildOpenApiInputSchema(
       param.schema && typeof param.schema === 'object'
         ? resolveRef(param.schema as Record<string, unknown>, spec)
         : { type: typeof param.type === 'string' ? param.type : 'string' };
+
+    if (param.in === 'body') {
+      if (
+        paramSchema.properties &&
+        typeof paramSchema.properties === 'object' &&
+        !Array.isArray(paramSchema.properties)
+      ) {
+        for (const [propName, propSchema] of Object.entries(
+          paramSchema.properties as Record<string, unknown>
+        )) {
+          properties[propName] =
+            propSchema && typeof propSchema === 'object'
+              ? resolveRef(propSchema as Record<string, unknown>, spec)
+              : propSchema;
+        }
+        if (Array.isArray(paramSchema.required)) {
+          for (const req of paramSchema.required) {
+            if (typeof req === 'string' && !required.includes(req)) {
+              required.push(req);
+            }
+          }
+        }
+      } else {
+        properties[paramName] = paramSchema;
+        if (param.required === true && !required.includes(paramName)) {
+          required.push(paramName);
+        }
+      }
+      continue;
+    }
 
     properties[paramName] = {
       ...paramSchema,
@@ -360,9 +478,28 @@ async function parseOpenApiSpecs(repoPath: string): Promise<{
           specDescription = info.description;
         }
 
-        for (const [routePath, rawPathItem] of Object.entries(
+        let specBasePath = '';
+        if (typeof spec.basePath === 'string' && spec.basePath.trim()) {
+          specBasePath = spec.basePath.trim().replace(/\/+$/, '');
+        } else if (Array.isArray(spec.servers) && spec.servers.length > 0) {
+          const firstServer = spec.servers[0];
+          if (firstServer && typeof firstServer === 'object' && typeof (firstServer as Record<string, unknown>).url === 'string') {
+            try {
+              const serverUrl = new URL((firstServer as Record<string, unknown>).url as string, 'http://localhost');
+              specBasePath = serverUrl.pathname.replace(/\/+$/, '');
+            } catch {
+              // Ignore invalid server URL
+            }
+          }
+        }
+
+        for (const [rawRoutePath, rawPathItem] of Object.entries(
           spec.paths as Record<string, unknown>
         )) {
+          const routePath =
+            specBasePath && specBasePath !== '/'
+              ? `${specBasePath}${rawRoutePath.startsWith('/') ? rawRoutePath : `/${rawRoutePath}`}`
+              : rawRoutePath;
           if (!rawPathItem || typeof rawPathItem !== 'object' || Array.isArray(rawPathItem)) {
             continue;
           }
@@ -421,6 +558,9 @@ async function collectSourceFiles(dir: string): Promise<string[]> {
     if (entry.isDirectory()) {
       results.push(...(await collectSourceFiles(fullPath)));
     } else if (entry.isFile()) {
+      if (/(\.(test|spec)\.[cm]?[jt]s$|_test\.(go|py)$|^test_.*\.py$)/i.test(entry.name)) {
+        continue;
+      }
       const ext = path.extname(entry.name).toLowerCase();
       if (['.ts', '.js', '.mts', '.mjs', '.cts', '.cjs', '.py', '.go'].includes(ext)) {
         results.push(fullPath);
@@ -462,13 +602,18 @@ function buildRouteInputSchema(routePath: string, method: HttpMethod): Record<st
 
 function extractNextAppRouterPath(filePath: string, repoPath: string): string | null {
   const rel = path.relative(repoPath, filePath).replace(/\\/g, '/');
-  const match = rel.match(/^(?:src\/)?app\/(.+)\/route\.(?:[cm]?[jt]s)$/);
+  const match = rel.match(/^(?:src\/)?app(?:\/(.+))?\/route\.(?:[cm]?[jt]s)$/);
   if (!match) {
     return null;
   }
+  if (!match[1]) {
+    return '/';
+  }
   const segments = match[1]
     .split('/')
-    .filter((seg) => !(seg.startsWith('(') && seg.endsWith(')')))
+    .filter(
+      (seg) => !(seg.startsWith('(') && seg.endsWith(')')) && !seg.startsWith('@')
+    )
     .map((seg) => {
       const catchAll = seg.match(/^\[\[?\.\.\.([^\]]+)\]\]?$/);
       if (catchAll) return `:${catchAll[1]}`;
@@ -483,13 +628,38 @@ function normalizeFlaskPath(rawPath: string): string {
   return rawPath.replace(/<(?:[a-zA-Z_][a-zA-Z0-9_]*:)?([a-zA-Z_][a-zA-Z0-9_]*)>/g, '{$1}');
 }
 
+function stripCommentsAndDocstrings(content: string, ext: string): string {
+  if (ext === '.py') {
+    return content
+      .replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, '')
+      .replace(/#.*$/gm, '');
+  }
+  return content.replace(/\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/.*$/gm, '$1');
+}
+
+function extractBalancedParens(text: string, openParenIdx: number): string {
+  let depth = 0;
+  for (let i = openParenIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return text.slice(openParenIdx + 1, i);
+      }
+    }
+  }
+  return text.slice(openParenIdx + 1);
+}
+
 function scanSourceContent(
   filePath: string,
-  content: string,
+  rawContent: string,
   repoPath: string = '',
 ): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
   const ext = path.extname(filePath).toLowerCase();
+  const content = stripCommentsAndDocstrings(rawContent, ext);
 
   if (ext === '.py') {
     const fastApiRegex =
@@ -517,11 +687,12 @@ function scanSourceContent(
     }
 
     const flaskRouteRegex =
-      /@[a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*route\s*\(\s*(['"])([^'"]+)\1([^)]*)\)/gim;
+      /@[a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*route\s*\(\s*(['"])([^'"]+)\1/gim;
     for (const match of content.matchAll(flaskRouteRegex)) {
       const routePath = normalizeFlaskPath(match[2]);
-      const argsTail = match[3] ?? '';
-      const methodsMatch = argsTail.match(/methods\s*=\s*[\[(]([^\])]+)[\])]/i);
+      const openParenIdx = content.indexOf('(', match.index ?? 0);
+      const fullArgs = openParenIdx >= 0 ? extractBalancedParens(content, openParenIdx) : '';
+      const methodsMatch = fullArgs.match(/methods\s*=\s*(?:tuple\s*\(\s*)?[\[(]([^\])]+)[\])]/i);
       const parsedMethods: HttpMethod[] = methodsMatch
         ? Array.from(methodsMatch[1].matchAll(/['"]([a-zA-Z]+)['"]/g))
             .map((m) => m[1].toLowerCase() as HttpMethod)
@@ -562,6 +733,7 @@ function scanSourceContent(
     for (const match of content.matchAll(goRouterRegex)) {
       const method = match[1].toLowerCase() as HttpMethod;
       const routePath = match[2];
+      if (!routePath.startsWith('/')) continue;
       tools.push({
         name: routeToToolName(method, routePath),
         description: `${method.toUpperCase()} ${routePath}`,
@@ -578,6 +750,7 @@ function scanSourceContent(
     for (const match of content.matchAll(goHttpRegex)) {
       const method = (match[1] ?? 'GET').toLowerCase() as HttpMethod;
       const routePath = match[2];
+      if (!routePath.startsWith('/')) continue;
       tools.push({
         name: routeToToolName(method, routePath),
         description: `${method.toUpperCase()} ${routePath}`,
@@ -612,11 +785,28 @@ function scanSourceContent(
     }
   }
 
+  const mountPrefixes = new Map<string, string>();
+  const useRegex =
+    /(?:^|[^\w$.])(?:app|router|server)\s*\.\s*use\s*\(\s*(['"`])([^'"`]+)\1\s*,\s*([a-zA-Z_$][a-zA-Z0-9_$]*)/gim;
+  for (const useMatch of content.matchAll(useRegex)) {
+    const prefix = useMatch[2].replace(/\/+$/, '');
+    const routerVar = useMatch[3];
+    if (prefix.startsWith('/')) {
+      mountPrefixes.set(routerVar, prefix);
+    }
+  }
+
   const jsRouteRegex =
-    /(?:^|[^\w$.])(?:app|router|server|fastify)\s*\.\s*(get|post|put|patch|delete|head)\s*(?:<[^>]*>)?\s*\(\s*(['"`])([^'"`]+)\2/gim;
+    /(?:^|[^\w$.])(app|router|server|fastify)\s*\.\s*(get|post|put|patch|delete|head)\s*(?:<[^>]*>)?\s*\(\s*(['"`])([^'"`]+)\3/gim;
   for (const match of content.matchAll(jsRouteRegex)) {
-    const method = match[1].toLowerCase() as HttpMethod;
-    const routePath = match[3];
+    const targetVar = match[1];
+    const method = match[2].toLowerCase() as HttpMethod;
+    const rawRoutePath = match[4];
+    if (!rawRoutePath.startsWith('/')) continue;
+    const prefix = mountPrefixes.get(targetVar) ?? '';
+    const routePath = prefix
+      ? `${prefix}${rawRoutePath === '/' ? '' : rawRoutePath}` || '/'
+      : rawRoutePath;
     tools.push({
       name: routeToToolName(method, routePath),
       description: `${method.toUpperCase()} ${routePath}`,

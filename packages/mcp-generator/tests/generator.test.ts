@@ -105,4 +105,50 @@ describe('generateMcpServer', () => {
     expect(augmentCode).toContain('"alreadyExposed"');
     expect(augmentCode).toContain('registerMissingTools');
   });
+
+  it('hardens generated code against path traversal, SSRF, empty-body Content-Type, and upgrades Zod types', async () => {
+    const outDir = await makeTempDir('voice-mcp-hardened-');
+    const manifest: AppManifest = {
+      name: 'hardened-app',
+      version: '1.0.0',
+      voice: { provider: 'openai-realtime', model: 'gpt-4o-realtime-preview', voice: 'alloy' },
+      policy: { mode: 'read-only', toolRules: {} },
+      mcpServers: [],
+      tools: [
+        {
+          name: 'update_item',
+          description: 'Update item',
+          riskLevel: 'write',
+          inputSchema: {
+            type: 'object',
+            properties: JSON.parse(
+              JSON.stringify({
+                id: { type: 'string' },
+                count: { type: 'integer' },
+                status: { type: 'string', enum: ['open', 'closed'] },
+                tags: { type: 'array', items: { type: 'string' } },
+                meta: { type: 'object', properties: { flag: { type: 'boolean' } }, required: ['flag'] },
+              }).replace(/\}$/, ',"__proto__":{"type":"string"}}')
+            ),
+            required: ['id', 'count'],
+          },
+          source: { type: 'openapi', endpoint: 'POST /items/{id}' },
+        },
+      ],
+    };
+
+    const result = await generateMcpServer(manifest, outDir);
+    const code = await fs.readFile(result.files[0], 'utf8');
+
+    expect(code).toContain("process.env.TARGET_APP_URL ?? 'http://127.0.0.1:3000'");
+    expect(code).toContain('path traversal is not allowed');
+    expect(code).toContain('protocol-relative URLs are not allowed');
+    expect(code).toContain('AbortSignal.timeout(30_000)');
+    expect(code).toContain('if (hasPayload) {');
+    expect(code).toContain('if (isEntrypoint)');
+    expect(code).toContain('z.number().int()');
+    expect(code).toContain('z.enum(["open", "closed"])');
+    expect(code).toContain('z.array(z.string())');
+    expect(code).toContain('"__proto__": z.string().optional()');
+  });
 });
