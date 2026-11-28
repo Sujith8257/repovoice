@@ -238,10 +238,10 @@
         display: flex;
         flex-direction: column;
         align-items: center;
-        justify-content: center;
-        padding: 8px 24px 16px;
+        justify-content: flex-start;
+        padding: 4px 20px 12px;
         min-height: 0;
-        gap: 24px;
+        gap: 14px;
       }
 
       .orb-wrap {
@@ -261,9 +261,9 @@
 
       .rp-mark {
         position: relative;
-        width: 168px;
-        height: 168px;
-        border-radius: 44px;
+        width: 92px;
+        height: 92px;
+        border-radius: 26px;
         display: grid;
         place-items: center;
         background: linear-gradient(145deg, #f0f9ff 0%, var(--accent-surface) 60%, var(--accent-border) 100%);
@@ -274,7 +274,7 @@
       }
 
       .rp-text {
-        font-size: 64px;
+        font-size: 36px;
         font-weight: 800;
         letter-spacing: -0.06em;
         line-height: 1;
@@ -293,7 +293,7 @@
       /* Live Transcript Stream */
       .transcript-panel {
         width: 100%;
-        max-width: 580px;
+        max-width: 680px;
         flex: 1;
         min-height: 120px;
         max-height: 340px;
@@ -396,7 +396,8 @@
       .t-command {
         align-self: center;
         font-size: 12px;
-        padding: 6px 12px;
+        line-height: 1.45;
+        padding: 7px 12px;
         border-radius: 12px;
         background: var(--surface);
         border: 1px solid var(--border);
@@ -985,7 +986,17 @@
         connectIcon.innerHTML = connected ? CLOSE_SVG : PLAY_SVG;
       }
 
-      function appendTranscript(role, text, isFinal = true, forceScroll = false) {
+      function cleanTranscriptText(raw) {
+        return String(raw || '')
+          .replace(/\[[a-zA-Z][a-zA-Z\s-]{1,24}\]/g, '')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+      }
+
+      function appendTranscript(role, rawText, isFinal = true, forceScroll = false) {
+        const text = cleanTranscriptText(rawText);
+        if (!text) return;
+
         hideEmptyState();
         const shouldScroll = forceScroll || isNearBottom();
         const normalizedRole = role === 'user' ? 'user' : 'assistant';

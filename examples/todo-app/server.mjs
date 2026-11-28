@@ -15,6 +15,10 @@ function sendJson(res, status, data) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
 
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return sendJson(res, 200, { status: 'ok' });
+  }
+
   if (req.method === 'GET' && url.pathname === '/todos') {
     const completedParam = url.searchParams.get('completed');
     const filtered =
@@ -27,10 +31,19 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/todos') {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid JSON body' });
+    }
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!title) {
+      return sendJson(res, 400, { error: 'Field "title" is required' });
+    }
     const todo = {
       id: String(nextId++),
-      title: String(body.title ?? 'Untitled'),
+      title,
       completed: false,
     };
     todos.push(todo);
