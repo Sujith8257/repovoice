@@ -177,6 +177,7 @@ describe('ModularPipelineAdapter', () => {
 
     await adapter.connect(sampleTools);
     await adapter.sendAudio(Buffer.from('FAKE_WAV_INPUT'));
+    await adapter.commitAudio();
 
     expect(sttCalls).toBe(prevSttCalls + 1);
     expect(transcripts[0]).toEqual({ role: 'user', text: 'Check weather in Tokyo' });

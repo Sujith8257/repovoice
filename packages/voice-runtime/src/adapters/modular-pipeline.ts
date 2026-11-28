@@ -85,6 +85,7 @@ function resolveTtsBaseUrl(tts: TtsConfig & ModularEndpointOptions): string {
 
 function resolveSttApiKey(stt: SttConfig): string | undefined {
   if (stt.apiKey) return stt.apiKey;
+  if (process.env.STT_API_KEY) return process.env.STT_API_KEY;
   if (stt.provider === 'groq') return process.env.GROQ_API_KEY;
   if (stt.provider === 'openai') return process.env.OPENAI_API_KEY;
   return undefined;
@@ -92,6 +93,7 @@ function resolveSttApiKey(stt: SttConfig): string | undefined {
 
 function resolveLlmApiKey(llm: LlmConfig): string | undefined {
   if (llm.apiKey) return llm.apiKey;
+  if (process.env.LLM_API_KEY) return process.env.LLM_API_KEY;
   if (llm.provider === 'groq') return process.env.GROQ_API_KEY;
   if (llm.provider === 'openai') return process.env.OPENAI_API_KEY;
   return undefined;
@@ -99,9 +101,43 @@ function resolveLlmApiKey(llm: LlmConfig): string | undefined {
 
 function resolveTtsApiKey(tts: TtsConfig): string | undefined {
   if (tts.apiKey) return tts.apiKey;
+  if (process.env.TTS_API_KEY) return process.env.TTS_API_KEY;
   if (tts.provider === 'elevenlabs') return process.env.ELEVENLABS_API_KEY;
   if (tts.provider === 'openai') return process.env.OPENAI_API_KEY;
   return undefined;
+}
+
+function wrapPcm16AsWav(pcm: Buffer, sampleRate = 16000, channels = 1, bitsPerSample = 16): Buffer {
+  if (pcm.length >= 4 && pcm.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return pcm;
+  }
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function inferAudioFormat(contentType: string | null): string {
+  if (!contentType) return 'mp3';
+  const lower = contentType.toLowerCase();
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('pcm')) return 'pcm16';
+  if (lower.includes('flac')) return 'flac';
+  return 'mp3';
 }
 
 function safeParseJson(raw: string): Record<string, unknown> {
@@ -124,6 +160,8 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
   private tools: ToolDefinition[] = [];
   private messages: ChatMessage[] = [];
   private pendingToolCallIds = new Set<string>();
+  private audioChunks: Buffer[] = [];
+  private turnChain: Promise<void> = Promise.resolve();
   private connected = false;
   private closed = false;
 
@@ -146,11 +184,25 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
 
   async sendAudio(chunk: Buffer): Promise<void> {
     this.ensureConnected();
+    if (chunk.length > 0) {
+      this.audioChunks.push(chunk);
+    }
+  }
+
+  async commitAudio(): Promise<void> {
+    this.ensureConnected();
+    if (this.audioChunks.length === 0) {
+      return;
+    }
+    const raw = Buffer.concat(this.audioChunks);
+    this.audioChunks = [];
+    const wav = wrapPcm16AsWav(raw);
+
     const sttBaseUrl = resolveSttBaseUrl(this.options.stt);
     const formData = new FormData();
     formData.append(
       'file',
-      new Blob([new Uint8Array(chunk)], { type: 'audio/wav' }),
+      new Blob([new Uint8Array(wav)], { type: 'audio/wav' }),
       'audio.wav',
     );
     formData.append('model', this.options.stt.model ?? 'whisper-1');
@@ -164,7 +216,7 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
       headers.Authorization = `Bearer ${sttApiKey}`;
     }
 
-    const response = await this.fetchImpl(`${sttBaseUrl}/v1/audio/transcriptions`, {
+    const response = await this.fetchWithTimeout(`${sttBaseUrl}/v1/audio/transcriptions`, {
       method: 'POST',
       headers,
       body: formData,
@@ -188,13 +240,18 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
 
   async sendText(text: string): Promise<void> {
     this.ensureConnected();
-    this.emit('transcript', {
-      role: 'user',
-      text,
-      isFinal: true,
+    const run = this.turnChain.then(async () => {
+      this.ensureConnected();
+      this.emit('transcript', {
+        role: 'user',
+        text,
+        isFinal: true,
+      });
+      this.messages.push({ role: 'user', content: text });
+      await this.runLlmTurn();
     });
-    this.messages.push({ role: 'user', content: text });
-    await this.runLlmTurn();
+    this.turnChain = run.catch(() => undefined);
+    await run;
   }
 
   async submitToolResult(callId: string, result: unknown): Promise<void> {
@@ -249,7 +306,7 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
       }));
     }
 
-    const response = await this.fetchImpl(`${llmBaseUrl}/v1/chat/completions`, {
+    const response = await this.fetchWithTimeout(`${llmBaseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -315,7 +372,7 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
         headers['xi-api-key'] = ttsApiKey;
       }
 
-      response = await this.fetchImpl(
+      response = await this.fetchWithTimeout(
         `${ttsBaseUrl}/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
         {
           method: 'POST',
@@ -334,7 +391,7 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
         headers.Authorization = `Bearer ${ttsApiKey}`;
       }
 
-      response = await this.fetchImpl(`${ttsBaseUrl}/v1/audio/speech`, {
+      response = await this.fetchWithTimeout(`${ttsBaseUrl}/v1/audio/speech`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -355,8 +412,26 @@ export class ModularPipelineAdapter extends BaseVoiceAdapter {
     const arrayBuffer = await response.arrayBuffer();
     this.emit('audio', {
       audio: Buffer.from(arrayBuffer),
-      format: 'mp3',
+      format: inferAudioFormat(response.headers.get('content-type')),
     });
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs = 30_000,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      return await this.fetchImpl(url, {
+        ...init,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private ensureConnected(): void {

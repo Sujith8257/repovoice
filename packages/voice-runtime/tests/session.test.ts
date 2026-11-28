@@ -289,6 +289,7 @@ describe('createVoiceSessionServer', () => {
         audio: Buffer.from('FAKE_AUDIO').toString('base64'),
       }),
     );
+    ws.send(JSON.stringify({ type: 'audio_end' }));
 
     await waitConfirm;
 

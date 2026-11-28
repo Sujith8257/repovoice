@@ -87,7 +87,10 @@ export async function runServeCommand(
     manifest = await scanRepository(targetDir);
   }
 
-  const policyEngine = new PolicyEngine(policy);
+  const policyEngine = new PolicyEngine(
+    policy,
+    resolve(targetDir, '.voice-mcp', 'audit.jsonl'),
+  );
   const executeTool = createHttpToolExecutor(manifest, {
     targetUrl,
     headers: options.targetHeaders,
@@ -145,11 +148,18 @@ export async function runServeCommand(
             args: params,
             confirmed: true,
           });
-          const result = await executeTool(tool.name, params);
-          return {
-            isError: !result.ok,
-            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-          };
+          try {
+            const result = await executeTool(tool.name, params);
+            return {
+              isError: !result.ok,
+              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            };
+          } catch (err) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+            };
+          }
         }
 
         const evaluation = policyEngine.evaluate(tool.name, tool.riskLevel, params);
@@ -182,11 +192,18 @@ export async function runServeCommand(
           };
         }
 
-        const result = await executeTool(tool.name, params);
-        return {
-          isError: !result.ok,
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-        };
+        try {
+          const result = await executeTool(tool.name, params);
+          return {
+            isError: !result.ok,
+            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          };
+        } catch (err) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+          };
+        }
       },
     );
   }

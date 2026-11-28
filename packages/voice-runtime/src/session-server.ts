@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { ToolDefinition, VoiceProviderConfig } from '@voice-infra-mcp/core';
@@ -91,16 +92,34 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   }
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function safeParseUrl(rawUrl: string | undefined): URL | null {
+  try {
+    return new URL(rawUrl ?? '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
 function isAuthorized(req: http.IncomingMessage, apiKey?: string): boolean {
   if (!apiKey) {
     return true;
   }
   const authHeader = req.headers.authorization;
-  if (authHeader === `Bearer ${apiKey}`) {
+  if (authHeader && constantTimeEqual(authHeader, `Bearer ${apiKey}`)) {
     return true;
   }
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  return url.searchParams.get('apiKey') === apiKey;
+  const url = safeParseUrl(req.url);
+  const queryKey = url?.searchParams.get('apiKey');
+  return queryKey !== null && queryKey !== undefined && constantTimeEqual(queryKey, apiKey);
 }
 
 /**
@@ -115,7 +134,18 @@ export async function createVoiceSessionServer(
   const adapterFactory = options.createAdapter ?? defaultCreateAdapter;
 
   const server = http.createServer((req, res) => {
-    if (req.url === '/health') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const pathname = safeParseUrl(req.url)?.pathname;
+    if (pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok' }));
       return;
@@ -126,8 +156,23 @@ export async function createVoiceSessionServer(
 
   const wss = new WebSocketServer({ noServer: true });
 
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      const tracked = client as WebSocket & { isAlive?: boolean };
+      if (tracked.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      tracked.isAlive = false;
+      if (client.readyState === WebSocket.OPEN) {
+        client.ping();
+      }
+    }
+  }, 30_000);
+  heartbeatInterval.unref?.();
+
   server.on('upgrade', (req, socket, head) => {
-    const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const pathname = safeParseUrl(req.url)?.pathname;
     if (pathname !== '/v1/voice/session') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
@@ -144,6 +189,11 @@ export async function createVoiceSessionServer(
   });
 
   wss.on('connection', (ws) => {
+    const tracked = ws as WebSocket & { isAlive?: boolean };
+    tracked.isAlive = true;
+    ws.on('pong', () => {
+      tracked.isAlive = true;
+    });
     void handleSessionConnection(ws, options, adapterFactory);
   });
 
@@ -165,6 +215,7 @@ export async function createVoiceSessionServer(
     port,
     url,
     close: async () => {
+      clearInterval(heartbeatInterval);
       for (const client of wss.clients) {
         client.close();
       }
@@ -202,6 +253,10 @@ async function handleSessionConnection(
     void cleanup();
   });
 
+  ws.on('error', () => {
+    void cleanup();
+  });
+
   const handleToolCall = async (event: VoiceToolCallEvent) => {
     if (!adapter || closed) {
       return;
@@ -215,6 +270,7 @@ async function handleSessionConnection(
       arguments: event.arguments,
     });
 
+    let resultSubmitted = false;
     try {
       const initial = await callGatewayTool(options.gatewayUrl, event.name, event.arguments);
 
@@ -223,7 +279,19 @@ async function handleSessionConnection(
         const key = `${event.callId}:${confirmationToken}`;
 
         const approved = await new Promise<boolean>((resolve) => {
-          pendingConfirmations.set(key, { resolve });
+          const timer = setTimeout(() => {
+            if (pendingConfirmations.delete(key)) {
+              resolve(false);
+            }
+          }, 300_000);
+          timer.unref?.();
+
+          pendingConfirmations.set(key, {
+            resolve: (val: boolean) => {
+              clearTimeout(timer);
+              resolve(val);
+            },
+          });
           sendJson(ws, {
             type: 'confirmation_required',
             callId: event.callId,
@@ -241,6 +309,7 @@ async function handleSessionConnection(
         }
 
         if (!approved) {
+          resultSubmitted = true;
           await adapter.submitToolResult(event.callId, {
             cancelled: true,
             reason: 'Tool call cancelled by user',
@@ -255,6 +324,7 @@ async function handleSessionConnection(
           confirmationToken,
         );
 
+        resultSubmitted = true;
         if (confirmed.status >= 200 && confirmed.status < 300) {
           await adapter.submitToolResult(event.callId, confirmed.body.result ?? confirmed.body);
         } else {
@@ -266,6 +336,7 @@ async function handleSessionConnection(
         return;
       }
 
+      resultSubmitted = true;
       if (initial.status >= 200 && initial.status < 300) {
         await adapter.submitToolResult(event.callId, initial.body.result ?? initial.body);
       } else {
@@ -277,19 +348,26 @@ async function handleSessionConnection(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       sendJson(ws, { type: 'error', message });
-      await adapter.submitToolResult(event.callId, { error: message }).catch(() => undefined);
+      if (!resultSubmitted) {
+        await adapter.submitToolResult(event.callId, { error: message }).catch(() => undefined);
+      }
     }
   };
 
   const readyPromise = (async () => {
     const tools = await fetchGatewayTools(options.gatewayUrl);
+    if (closed) {
+      return;
+    }
     const created = adapterFactory(options.provider);
+    adapter = created;
 
     created.on('audio', (payload) => {
       sendJson(ws, {
         type: 'audio',
         audio: payload.audio.toString('base64'),
         format: payload.format ?? 'pcm16',
+        ...(payload.sampleRate ? { sampleRate: payload.sampleRate } : {}),
       });
     });
 
@@ -317,7 +395,9 @@ async function handleSessionConnection(
     });
 
     await created.connect(tools);
-    adapter = created;
+    if (closed) {
+      await created.close().catch(() => undefined);
+    }
   })().catch((err) => {
     sendJson(ws, {
       type: 'error',
@@ -346,11 +426,12 @@ async function handleSessionConnection(
           const token = String(msg.confirmationToken ?? '');
           const approved = Boolean(msg.approved);
           const exactKey = `${callId}:${token}`;
-          const pending =
-            pendingConfirmations.get(exactKey) ??
-            Array.from(pendingConfirmations.entries()).find(([k]) =>
-              k.startsWith(`${callId}:`),
-            )?.[1];
+          const pending = token
+            ? pendingConfirmations.get(exactKey)
+            : (pendingConfirmations.get(exactKey) ??
+              Array.from(pendingConfirmations.entries()).find(([k]) =>
+                k.startsWith(`${callId}:`),
+              )?.[1]);
           if (pending) {
             pending.resolve(approved);
           }
@@ -364,8 +445,15 @@ async function handleSessionConnection(
 
         if (msg.type === 'text' && typeof msg.text === 'string') {
           await adapter.sendText(msg.text);
-        } else if (msg.type === 'audio' && typeof msg.audio === 'string') {
-          await adapter.sendAudio(Buffer.from(msg.audio, 'base64'));
+        } else if (msg.type === 'audio') {
+          const b64 = typeof msg.audio === 'string' ? msg.audio : typeof msg.data === 'string' ? msg.data : null;
+          if (b64 !== null) {
+            await adapter.sendAudio(Buffer.from(b64, 'base64'));
+          }
+        } else if (msg.type === 'interrupt') {
+          await adapter.interrupt?.();
+        } else if (msg.type === 'audio_end') {
+          await adapter.commitAudio?.();
         }
       } catch (err) {
         sendJson(ws, {

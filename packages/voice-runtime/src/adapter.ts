@@ -35,6 +35,8 @@ export interface VoiceAdapter {
   sendAudio(chunk: Buffer): Promise<void>;
   sendText(text: string): Promise<void>;
   submitToolResult(callId: string, result: unknown): Promise<void>;
+  interrupt?(): Promise<void>;
+  commitAudio?(): Promise<void>;
   close(): Promise<void>;
 
   on<K extends keyof VoiceAdapterEvents>(

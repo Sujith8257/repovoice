@@ -4,6 +4,7 @@ export interface HttpToolExecutorOptions {
   targetUrl?: string;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export interface HttpToolExecutionResult {
@@ -73,11 +74,18 @@ export function createHttpToolExecutor(
         const key = colonKey ?? braceKey ?? '';
         pathParamKeys.add(key);
         const value = args[key];
-        return encodeURIComponent(value !== undefined ? String(value) : '');
+        if (value === undefined || value === null || value === '') {
+          throw new Error(`Missing required path parameter: ${key}`);
+        }
+        return encodeURIComponent(String(value));
       },
     );
 
-    const url = new URL(resolvedPath, baseUrl);
+    const parsedBase = new URL(baseUrl);
+    const basePath = parsedBase.pathname.replace(/\/+$/, '');
+    const relPath = resolvedPath.startsWith('/') ? resolvedPath : `/${resolvedPath}`;
+    parsedBase.pathname = `${basePath}${relPath}`;
+    const url = parsedBase;
     const remaining: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(args)) {
       if (!pathParamKeys.has(key) && value !== undefined) {
@@ -104,16 +112,26 @@ export function createHttpToolExecutor(
       body = JSON.stringify(bodyPayload);
     }
 
-    const response = await fetchImpl(url.toString(), {
-      method,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
-      body,
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+    timer.unref?.();
+    let response: Response;
+    try {
+      response = await fetchImpl(url.toString(), {
+        method,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        body,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     const contentType = response.headers.get('content-type') ?? '';
-    const data = contentType.includes('application/json')
-      ? await response.json().catch(() => null)
-      : await response.text();
+    const data =
+      contentType.includes('application/json') || contentType.includes('+json')
+        ? await response.json().catch(() => null)
+        : await response.text();
 
     return {
       ok: response.ok,

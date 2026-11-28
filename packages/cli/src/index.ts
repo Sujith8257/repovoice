@@ -1,15 +1,20 @@
+import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { runDevCommand } from './commands/dev.js';
+import { runDoctorCommand } from './commands/doctor.js';
 import { runInitCommand } from './commands/init.js';
 import { runPolicyCommand } from './commands/policy.js';
 import { runServeCommand } from './commands/serve.js';
+import { runStatusCommand } from './commands/status.js';
 import type { ConfigTemplate } from './config.js';
 
 export { runDevCommand } from './commands/dev.js';
+export { runDoctorCommand } from './commands/doctor.js';
 export { runInitCommand } from './commands/init.js';
 export { runPolicyCommand } from './commands/policy.js';
 export { runServeCommand } from './commands/serve.js';
+export { runStatusCommand } from './commands/status.js';
 export { createHttpToolExecutor } from './executor.js';
 export {
   CONFIG_FILENAME,
@@ -41,8 +46,12 @@ export function createProgram(): Command {
       'Voice provider template (modular | openai-realtime | groq-elevenlabs | elevenlabs)',
       'modular',
     )
-    .action(async (dir: string | undefined, opts: { template: ConfigTemplate }) => {
-      const result = await runInitCommand(dir ?? '.', { template: opts.template });
+    .option('-f, --force', 'Overwrite existing policy and config files', false)
+    .action(async (dir: string | undefined, opts: { template: ConfigTemplate; force?: boolean }) => {
+      const result = await runInitCommand(dir ?? '.', {
+        template: opts.template,
+        force: opts.force,
+      });
       console.log(`Initialized Voice MCP in ${result.dir} (${result.mode})`);
       console.log(`  Policy : ${result.policyPath}`);
       console.log(`  Config : ${result.configPath}`);
@@ -100,13 +109,47 @@ export function createProgram(): Command {
       );
     });
 
+  program
+    .command('doctor')
+    .description('Check local Voice MCP configuration, policy, and manifest')
+    .option('-d, --dir <dir>', 'Project directory', '.')
+    .action(async (opts: { dir: string }) => {
+      const result = await runDoctorCommand(opts.dir);
+      for (const check of result.checks) {
+        console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.name}: ${check.detail}`);
+      }
+      if (!result.ok) {
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('status')
+    .description('Show Voice MCP project and server status')
+    .option('-d, --dir <dir>', 'Project directory', '.')
+    .option('--gateway-url <url>', 'Gateway URL to probe')
+    .option('--voice-url <url>', 'Voice session server URL to probe')
+    .action(async (opts: { dir: string; gatewayUrl?: string; voiceUrl?: string }) => {
+      const status = await runStatusCommand(opts);
+      console.log(JSON.stringify(status, null, 2));
+    });
+
   return program;
 }
 
-const isEntrypoint =
-  typeof process !== 'undefined' &&
-  Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+function checkIsEntrypoint(): boolean {
+  if (typeof process === 'undefined' || !process.argv[1]) {
+    return false;
+  }
+  try {
+    const resolvedArgv = realpathSync(process.argv[1]);
+    return import.meta.url === pathToFileURL(resolvedArgv).href;
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+const isEntrypoint = checkIsEntrypoint();
 
 if (isEntrypoint) {
   createProgram()

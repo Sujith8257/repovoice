@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AppManifest } from '@voice-infra-mcp/core';
 import {
@@ -5,6 +6,8 @@ import {
   scanRepository,
 } from '@voice-infra-mcp/mcp-generator';
 import {
+  CONFIG_FILENAME,
+  POLICY_FILENAME,
   createConfigTemplate,
   createDefaultPolicy,
   writeConfigFile,
@@ -15,6 +18,7 @@ import {
 
 export interface InitCommandOptions {
   template?: ConfigTemplate;
+  force?: boolean;
 }
 
 export interface InitCommandResult {
@@ -37,11 +41,18 @@ export async function runInitCommand(
   const manifest = await scanRepository(targetDir);
   const genResult = await generateMcpServer(manifest, targetDir);
 
-  const policyPath = await writePolicyFile(targetDir, createDefaultPolicy());
-  const configPath = await writeConfigFile(
-    targetDir,
-    createConfigTemplate(template),
-  );
+  const policyTarget = resolve(targetDir, POLICY_FILENAME);
+  const policyPath =
+    !options.force && existsSync(policyTarget)
+      ? policyTarget
+      : await writePolicyFile(targetDir, createDefaultPolicy());
+
+  const configTarget = resolve(targetDir, CONFIG_FILENAME);
+  const configPath =
+    !options.force && existsSync(configTarget)
+      ? configTarget
+      : await writeConfigFile(targetDir, createConfigTemplate(template));
+
   const manifestPath = await writeManifestFile(targetDir, manifest);
 
   return {

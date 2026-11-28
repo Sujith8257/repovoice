@@ -10,6 +10,7 @@ export interface DevCommandOptions {
   gatewayPort?: number;
   voicePort?: number;
   host?: string;
+  apiKey?: string;
   targetUrl?: string;
   targetHeaders?: Record<string, string>;
 }
@@ -75,14 +76,18 @@ export async function runDevCommand(
     manifest,
     policy,
     toolExecutor,
+    auditLogPath: resolve(targetDir, '.voice-mcp', 'audit.jsonl'),
   });
   await startServerIfNeeded(gatewayServer, gatewayPort, host);
 
-  const gatewayUrl = `http://${host}:${gatewayPort}`;
+  const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+  const gatewayUrl = `http://${connectHost}:${gatewayPort}`;
   const voiceServer = await createVoiceSessionServer({
     provider,
     gatewayUrl,
     port: voicePort,
+    host,
+    apiKey: options.apiKey ?? process.env.VOICE_MCP_API_KEY,
   });
 
   const voiceWsUrl = `ws://${host}:${voicePort}/v1/voice/session`;
@@ -96,12 +101,25 @@ export async function runDevCommand(
     `  Policy       : mode=${policy.mode}, toolRules=${ruleCount}, tools=${manifest.tools.length}`,
   );
 
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    await closeServer(voiceServer);
+    await closeServer(gatewayServer);
+  };
+
+  const onSignal = () => {
+    void close().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
   return {
     gatewayUrl,
     voiceWsUrl,
-    close: async () => {
-      await closeServer(voiceServer);
-      await closeServer(gatewayServer);
-    },
+    close,
   };
 }

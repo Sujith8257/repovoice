@@ -157,6 +157,12 @@ export class ElevenLabsAdapter extends BaseVoiceAdapter {
 
       const onOpen = () => {
         ws.off('error', onInitialError);
+        ws.off('close', onInitialClose);
+        if (this.closed) {
+          ws.close();
+          reject(new Error('ElevenLabsAdapter closed during connect'));
+          return;
+        }
         this.attachListeners(ws);
 
         const override: Record<string, unknown> = {};
@@ -177,11 +183,19 @@ export class ElevenLabsAdapter extends BaseVoiceAdapter {
 
       const onInitialError = (err: Error) => {
         ws.off('open', onOpen);
+        ws.off('close', onInitialClose);
         reject(err);
+      };
+
+      const onInitialClose = () => {
+        ws.off('open', onOpen);
+        ws.off('error', onInitialError);
+        reject(new Error('ElevenLabsAdapter WebSocket closed before opening'));
       };
 
       ws.once('open', onOpen);
       ws.once('error', onInitialError);
+      ws.once('close', onInitialClose);
     });
   }
 
@@ -203,11 +217,12 @@ export class ElevenLabsAdapter extends BaseVoiceAdapter {
 
   async submitToolResult(callId: string, result: unknown): Promise<void> {
     this.ensureOpen();
+    const isError = Boolean(result && typeof result === 'object' && 'error' in result);
     this.sendEvent({
       type: 'client_tool_result',
       tool_call_id: callId,
       result: typeof result === 'string' ? result : JSON.stringify(result),
-      is_error: false,
+      is_error: isError,
     });
   }
 
@@ -221,7 +236,11 @@ export class ElevenLabsAdapter extends BaseVoiceAdapter {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       await new Promise<void>((resolve) => {
         ws.once('close', () => resolve());
-        ws.close();
+        if (ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate();
+        } else {
+          ws.close();
+        }
       });
     }
     this.emit('close');

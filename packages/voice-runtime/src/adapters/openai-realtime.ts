@@ -41,6 +41,7 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
   private readonly options: OpenAIRealtimeAdapterOptions;
   private ws: WebSocket | null = null;
   private closed = false;
+  private readonly pendingToolCalls = new Set<string>();
 
   constructor(options: OpenAIRealtimeAdapterOptions) {
     super();
@@ -68,6 +69,12 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
 
       const onOpen = () => {
         ws.off('error', onInitialError);
+        ws.off('close', onInitialClose);
+        if (this.closed) {
+          ws.close();
+          reject(new Error('OpenAIRealtimeAdapter closed during connect'));
+          return;
+        }
         this.attachListeners(ws);
         this.sendEvent({
           type: 'session.update',
@@ -89,11 +96,19 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
 
       const onInitialError = (err: Error) => {
         ws.off('open', onOpen);
+        ws.off('close', onInitialClose);
         reject(err);
+      };
+
+      const onInitialClose = () => {
+        ws.off('open', onOpen);
+        ws.off('error', onInitialError);
+        reject(new Error('OpenAIRealtimeAdapter WebSocket closed before opening'));
       };
 
       ws.once('open', onOpen);
       ws.once('error', onInitialError);
+      ws.once('close', onInitialClose);
     });
   }
 
@@ -125,6 +140,7 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
 
   async submitToolResult(callId: string, result: unknown): Promise<void> {
     this.ensureOpen();
+    this.pendingToolCalls.delete(callId);
     this.sendEvent({
       type: 'conversation.item.create',
       item: {
@@ -133,6 +149,19 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
         output: typeof result === 'string' ? result : JSON.stringify(result),
       },
     });
+    if (this.pendingToolCalls.size === 0) {
+      this.sendEvent({ type: 'response.create' });
+    }
+  }
+
+  async interrupt(): Promise<void> {
+    this.ensureOpen();
+    this.sendEvent({ type: 'response.cancel' });
+  }
+
+  async commitAudio(): Promise<void> {
+    this.ensureOpen();
+    this.sendEvent({ type: 'input_audio_buffer.commit' });
     this.sendEvent({ type: 'response.create' });
   }
 
@@ -141,16 +170,21 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
       return;
     }
     this.closed = true;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    this.pendingToolCalls.clear();
+    const ws = this.ws;
+    this.ws = null;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       await new Promise<void>((resolve) => {
-        const ws = this.ws!;
         ws.once('close', () => resolve());
-        ws.close();
+        if (ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate();
+        } else {
+          ws.close();
+        }
       });
     } else {
       this.emit('close');
     }
-    this.ws = null;
   }
 
   private attachListeners(ws: WebSocket): void {
@@ -182,6 +216,7 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
           this.emit('audio', {
             audio: Buffer.from(event.delta, 'base64'),
             format: 'pcm16',
+            sampleRate: 24000,
           });
         }
         break;
@@ -230,6 +265,7 @@ export class OpenAIRealtimeAdapter extends BaseVoiceAdapter {
       }
       case 'response.function_call_arguments.done': {
         if (event.call_id && event.name) {
+          this.pendingToolCalls.add(event.call_id);
           this.emit('tool_call', {
             callId: event.call_id,
             name: event.name,
