@@ -37,7 +37,15 @@ export interface AuditLogEntry {
 const DEFAULT_AUDIT_LOG_PATH = '.voice-mcp/audit.jsonl';
 const DEFAULT_CONFIRMATION_TTL_MS = 5 * 60 * 1000;
 const SENSITIVE_KEY_PATTERN =
-  /^(password|passwd|secret|token|apikey|api_key|authorization|auth|cookie|credential|private_key)$/i;
+  /(?:^|_)(?:password|passwd|secret|token|apikey|api_key|authorization|auth|cookie|credential|private_key)(?:_|$)/;
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .toLowerCase();
+  return SENSITIVE_KEY_PATTERN.test(normalized);
+}
 
 export function redactSecrets(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -46,7 +54,7 @@ export function redactSecrets(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(k)) {
+      if (isSensitiveKey(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = redactSecrets(v);
