@@ -127,9 +127,16 @@ function renderToolRegistration(tool: ToolDefinition, serverVar: string): string
           : remaining;
 
       try {
+        const headers: Record<string, string> = {};
+        if (hasBody) {
+          headers['content-type'] = 'application/json';
+        }
+        if (TARGET_APP_TOKEN) {
+          headers['authorization'] = \`Bearer \${TARGET_APP_TOKEN}\`;
+        }
         const response = await fetch(url.toString(), {
           method,
-          headers: hasBody ? { 'content-type': 'application/json' } : undefined,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
           body: hasBody && Object.keys(remaining).length > 0 ? JSON.stringify(bodyPayload) : undefined,
         });
         const text = await response.text();
@@ -162,6 +169,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://localhost:3000';
+const TARGET_APP_TOKEN = process.env.TARGET_APP_TOKEN;
 
 export function createMcpServer(): McpServer {
   const server = new McpServer({
@@ -200,6 +208,7 @@ function renderUpgradeAugment(manifest: AppManifest): string {
 import { z } from 'zod';
 
 const TARGET_APP_URL = process.env.TARGET_APP_URL ?? 'http://localhost:3000';
+const TARGET_APP_TOKEN = process.env.TARGET_APP_TOKEN;
 
 export const existingMcpServers = ${JSON.stringify(manifest.mcpServers, null, 2)} as const;
 

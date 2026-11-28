@@ -3,12 +3,15 @@ import { createGatewayServer } from '@voice-infra-mcp/gateway';
 import { scanRepository } from '@voice-infra-mcp/mcp-generator';
 import { createVoiceSessionServer } from '@voice-infra-mcp/voice-runtime';
 import { readConfigFile, readManifestFile, readPolicyFile } from '../config.js';
+import { createHttpToolExecutor } from '../executor.js';
 
 export interface DevCommandOptions {
   dir?: string;
   gatewayPort?: number;
   voicePort?: number;
   host?: string;
+  targetUrl?: string;
+  targetHeaders?: Record<string, string>;
 }
 
 export interface DevServerHandles {
@@ -59,9 +62,19 @@ export async function runDevCommand(
     manifest = await scanRepository(targetDir);
   }
 
+  const targetUrl =
+    options.targetUrl ??
+    process.env.TARGET_APP_URL ??
+    'http://127.0.0.1:3000';
+  const toolExecutor = createHttpToolExecutor(manifest, {
+    targetUrl,
+    headers: options.targetHeaders,
+  });
+
   const gatewayServer = await createGatewayServer({
     manifest,
     policy,
+    toolExecutor,
   });
   await startServerIfNeeded(gatewayServer, gatewayPort, host);
 
@@ -78,6 +91,7 @@ export async function runDevCommand(
   console.log(`Voice MCP Dev Server running`);
   console.log(`  Voice WS URL : ${voiceWsUrl}`);
   console.log(`  Gateway URL  : ${gatewayUrl}`);
+  console.log(`  Target URL   : ${targetUrl}`);
   console.log(
     `  Policy       : mode=${policy.mode}, toolRules=${ruleCount}, tools=${manifest.tools.length}`,
   );

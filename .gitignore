@@ -10,3 +10,4 @@ coverage/
 __pycache__/
 .pytest_cache/
 *.egg-info/
+our-plan.md

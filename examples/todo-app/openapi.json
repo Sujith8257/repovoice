@@ -1,0 +1,73 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Todo Example API",
+    "version": "1.0.0",
+    "description": "Minimal Todo CRUD API for testing Voice Infra MCP end-to-end."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:3000"
+    }
+  ],
+  "paths": {
+    "/todos": {
+      "get": {
+        "operationId": "list_todos",
+        "summary": "List all todos",
+        "parameters": [
+          {
+            "name": "completed",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" },
+            "description": "Filter by completion status"
+          }
+        ],
+        "responses": {
+          "200": { "description": "List of todos" }
+        }
+      },
+      "post": {
+        "operationId": "create_todo",
+        "summary": "Create a new todo",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                  "title": { "type": "string", "description": "Todo title" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Created todo" }
+        }
+      }
+    },
+    "/todos/{id}": {
+      "delete": {
+        "operationId": "delete_todo",
+        "summary": "Delete a todo by ID",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "Todo ID"
+          }
+        ],
+        "responses": {
+          "200": { "description": "Deleted todo" },
+          "404": { "description": "Todo not found" }
+        }
+      }
+    }
+  }
+}

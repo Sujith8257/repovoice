@@ -5,7 +5,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm --workspaces run build",
+    "build": "npm --workspace=@voice-infra-mcp/core run build && npm --workspace=@voice-infra-mcp/gateway --workspace=@voice-infra-mcp/mcp-generator --workspace=@voice-infra-mcp/voice-runtime --workspace=@voice-infra-mcp/sdk-ts run build && npm --workspace=@voice-infra-mcp/cli run build",
     "test": "npm --workspaces run test",
     "typecheck": "npm --workspaces run typecheck"
   },
