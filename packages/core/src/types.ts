@@ -76,12 +76,25 @@ export const GeminiLiveConfigSchema = z.object({
 export type GeminiLiveConfig = z.infer<typeof GeminiLiveConfigSchema>;
 
 /**
+ * ElevenLabs Conversational AI voice provider configuration.
+ */
+export const ElevenLabsConfigSchema = z.object({
+  provider: z.literal('elevenlabs'),
+  apiKey: z.string().optional(),
+  agentId: z.string().min(1).optional(),
+  voice: z.string().optional(),
+  instructions: z.string().optional(),
+});
+export type ElevenLabsConfig = z.infer<typeof ElevenLabsConfigSchema>;
+
+/**
  * Speech-to-text sub-configuration for modular voice pipelines.
  */
 export const SttConfigSchema = z.object({
   provider: z.string().min(1),
   model: z.string().optional(),
   apiKey: z.string().optional(),
+  baseUrl: z.string().url().optional(),
   language: z.string().optional(),
 });
 export type SttConfig = z.infer<typeof SttConfigSchema>;
@@ -93,6 +106,7 @@ export const LlmConfigSchema = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   apiKey: z.string().optional(),
+  baseUrl: z.string().url().optional(),
   temperature: z.number().min(0).max(2).optional(),
 });
 export type LlmConfig = z.infer<typeof LlmConfigSchema>;
@@ -105,6 +119,7 @@ export const TtsConfigSchema = z.object({
   model: z.string().optional(),
   voice: z.string().optional(),
   apiKey: z.string().optional(),
+  baseUrl: z.string().url().optional(),
 });
 export type TtsConfig = z.infer<typeof TtsConfigSchema>;
 
@@ -125,6 +140,7 @@ export type ModularVoiceConfig = z.infer<typeof ModularVoiceConfigSchema>;
 export const VoiceProviderConfigSchema = z.discriminatedUnion('provider', [
   OpenAIRealtimeConfigSchema,
   GeminiLiveConfigSchema,
+  ElevenLabsConfigSchema,
   ModularVoiceConfigSchema,
 ]);
 export type VoiceProviderConfig = z.infer<typeof VoiceProviderConfigSchema>;

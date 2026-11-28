@@ -189,4 +189,63 @@ describe('ModularPipelineAdapter', () => {
 
     await adapter.close();
   });
+
+  it('supports ElevenLabs TTS with xi-api-key and /v1/text-to-speech/:voiceId', async () => {
+    const fetchCalls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      fetchCalls.push({ url, headers, body: bodyStr });
+
+      if (url.endsWith('/v1/chat/completions')) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Hello from ElevenLabs!' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.includes('/v1/text-to-speech/voice_123')) {
+        return new Response(Buffer.from('ELEVEN_MP3'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      }
+
+      return new Response('Not found', { status: 404 });
+    };
+
+    const adapter = new ModularPipelineAdapter({
+      provider: 'modular',
+      stt: { provider: 'groq', model: 'whisper-large-v3-turbo', apiKey: 'groq-key' },
+      llm: { provider: 'groq', model: 'llama-3.3-70b-versatile', apiKey: 'groq-key' },
+      tts: {
+        provider: 'elevenlabs',
+        model: 'eleven_multilingual_v2',
+        voice: 'voice_123',
+        apiKey: 'el-key',
+      },
+      fetch: mockFetch,
+    });
+
+    const audioChunks: Buffer[] = [];
+    adapter.on('audio', (evt) => audioChunks.push(evt.audio));
+
+    await adapter.connect([]);
+    await adapter.sendText('Hi');
+
+    const ttsCall = fetchCalls.find((c) => c.url.includes('/v1/text-to-speech/'));
+    expect(ttsCall).toBeDefined();
+    expect(ttsCall?.url).toBe('https://api.elevenlabs.io/v1/text-to-speech/voice_123');
+    expect(ttsCall?.headers['xi-api-key']).toBe('el-key');
+    expect(JSON.parse(ttsCall?.body ?? '{}')).toEqual({
+      text: 'Hello from ElevenLabs!',
+      model_id: 'eleven_multilingual_v2',
+    });
+    expect(audioChunks).toEqual([Buffer.from('ELEVEN_MP3')]);
+
+    await adapter.close();
+  });
 });

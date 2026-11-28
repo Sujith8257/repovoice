@@ -3,6 +3,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { ToolDefinition, VoiceProviderConfig } from '@voice-infra-mcp/core';
 import type { VoiceAdapter, VoiceToolCallEvent } from './adapter.js';
 import { OpenAIRealtimeAdapter } from './adapters/openai-realtime.js';
+import { ElevenLabsAdapter } from './adapters/elevenlabs.js';
 import { ModularPipelineAdapter, type ModularPipelineOptions } from './adapters/modular-pipeline.js';
 
 export interface VoiceSessionServerOptions {
@@ -41,6 +42,9 @@ function defaultCreateAdapter(
 ): VoiceAdapter {
   if (provider.provider === 'openai-realtime') {
     return new OpenAIRealtimeAdapter(provider);
+  }
+  if (provider.provider === 'elevenlabs') {
+    return new ElevenLabsAdapter(provider);
   }
   if (provider.provider === 'modular') {
     return new ModularPipelineAdapter(provider as ModularPipelineOptions);
