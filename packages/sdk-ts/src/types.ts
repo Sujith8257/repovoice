@@ -20,6 +20,10 @@ export interface AudioEvent {
   audio: Uint8Array;
   /** Base64-encoded audio string when received over JSON. */
   data?: string;
+  /** Audio encoding format (e.g. 'pcm16', 'wav', 'mp3'). */
+  format?: string;
+  /** Audio sample rate in Hz (e.g. 24000). */
+  sampleRate?: number;
 }
 
 export interface ToolCallEvent {

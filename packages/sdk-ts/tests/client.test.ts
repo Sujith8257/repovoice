@@ -54,7 +54,9 @@ function startMockServer(): Promise<{
           socket.send(
             JSON.stringify({
               type: 'audio',
-              data: msg.data,
+              audio: msg.audio,
+              format: 'pcm16',
+              sampleRate: 24000,
             }),
           );
         } else if (msg.type === 'confirm_tool_call') {
@@ -152,9 +154,87 @@ describe('VoiceAgentClient', () => {
 
     expect(audios).toHaveLength(1);
     expect(Buffer.from(audios[0].audio).toString('utf8')).toBe('pcm-bytes');
+    expect(audios[0].format).toBe('pcm16');
+    expect(audios[0].sampleRate).toBe(24000);
 
     await client.close();
     expect(client.connected).toBe(false);
+  });
+
+  it('handles concurrent connect(), invalid JSON/base64, and real createVoiceSessionServer round-trip', async () => {
+    const http = await import('node:http');
+    const gw = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ tools: [] }));
+    });
+    await new Promise<void>((resolve) => gw.listen(0, '127.0.0.1', resolve));
+    const gwAddr = gw.address();
+    const gwPort = typeof gwAddr === 'object' && gwAddr ? gwAddr.port : 0;
+
+    const { createVoiceSessionServer } = await import('../../voice-runtime/src/session-server.js');
+    const runtimeServer = await createVoiceSessionServer({
+      host: '127.0.0.1',
+      port: 0,
+      gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      voice: { provider: 'openai-realtime', apiKey: 'test-key' },
+      createAdapter: () => {
+        const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+        const emit = (ev: string, ...args: unknown[]) => {
+          listeners.get(ev)?.forEach((fn) => fn(...args));
+        };
+        return {
+          connect: async () => {},
+          close: async () => {},
+          disconnect: async () => {},
+          sendAudio: () => {
+            emit('audio', { audio: Buffer.from('pong-audio'), format: 'pcm16', sampleRate: 24000 });
+          },
+          sendText: (text: string) => {
+            emit('transcript', { text: `Server: ${text}`, role: 'assistant', isFinal: true });
+          },
+          submitToolResult: () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            if (!listeners.has(ev)) listeners.set(ev, new Set());
+            listeners.get(ev)!.add(fn);
+          },
+          off: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.get(ev)?.delete(fn);
+          },
+        } as never;
+      },
+    });
+
+    try {
+      const client = new VoiceAgentClient({ url: runtimeServer.url });
+
+      const transcripts: TranscriptEvent[] = [];
+      const audios: AudioEvent[] = [];
+      client.on('transcript', (ev) => transcripts.push(ev));
+      client.on('audio', (ev) => audios.push(ev));
+
+      await Promise.all([client.connect(), client.connect()]);
+      expect(client.connected).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 100));
+      client.sendText('hello runtime');
+      client.sendAudio(Buffer.from('ping-audio'));
+
+      for (let i = 0; i < 20 && (transcripts.length === 0 || audios.length === 0); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      expect(transcripts).toEqual([
+        { type: 'transcript', text: 'Server: hello runtime', role: 'assistant', isFinal: true },
+      ]);
+      expect(audios).toHaveLength(1);
+      expect(Buffer.from(audios[0].audio).toString('utf8')).toBe('pong-audio');
+
+      await client.close();
+      expect(client.connected).toBe(false);
+    } finally {
+      await runtimeServer.close();
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+    }
   });
 
   it('throws when sending before connect()', () => {

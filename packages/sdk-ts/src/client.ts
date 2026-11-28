@@ -7,6 +7,7 @@ import type {
 
 interface MinimalWebSocket {
   readonly readyState: number;
+  binaryType?: string;
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   onopen: ((ev: unknown) => void) | null;
@@ -89,6 +90,7 @@ export class VoiceAgentClient {
   private readonly url: string;
   private readonly apiKey?: string;
   private ws: MinimalWebSocket | null = null;
+  private connectPromise: Promise<void> | null = null;
   private readonly listeners = new Map<
     VoiceClientEventName,
     Set<VoiceEventHandler<VoiceClientEventName>>
@@ -109,50 +111,62 @@ export class VoiceAgentClient {
     if (this.connected) {
       return;
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    const ws = await createIsomorphicWebSocket(this.url, this.apiKey);
-    this.ws = ws;
+    this.connectPromise = (async () => {
+      const ws = await createIsomorphicWebSocket(this.url, this.apiKey);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
 
-      ws.onopen = () => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-        this.emit('open', undefined);
-      };
+        ws.onopen = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+          this.emit('open', undefined);
+        };
 
-      ws.onerror = (err) => {
-        const message =
-          err && typeof err === 'object' && 'message' in err
-            ? String((err as { message: unknown }).message)
-            : 'WebSocket error';
-        if (!settled) {
-          settled = true;
-          reject(new Error(message));
-        }
-        this.emit('error', { type: 'error', message });
-      };
+        ws.onerror = (err) => {
+          const message =
+            err && typeof err === 'object' && 'message' in err
+              ? String((err as { message: unknown }).message)
+              : 'WebSocket error';
+          if (!settled) {
+            settled = true;
+            reject(new Error(message));
+          }
+          this.emit('error', { type: 'error', message });
+        };
 
-      ws.onmessage = (ev) => {
-        this.handleRawMessage(ev.data);
-      };
+        ws.onmessage = (ev) => {
+          this.handleRawMessage(ev.data);
+        };
 
-      ws.onclose = (ev) => {
-        this.ws = null;
-        if (!settled) {
-          settled = true;
-          reject(new Error(`WebSocket closed before opening (code ${ev?.code ?? 1006})`));
-        }
-        this.emit('close', {
-          type: 'close',
-          code: ev?.code,
-          reason: ev?.reason,
-        });
-      };
+        ws.onclose = (ev) => {
+          if (this.ws === ws) {
+            this.ws = null;
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error(`WebSocket closed before opening (code ${ev?.code ?? 1006})`));
+          }
+          this.emit('close', {
+            type: 'close',
+            code: ev?.code,
+            reason: ev?.reason,
+          });
+        };
+      });
+    })().finally(() => {
+      this.connectPromise = null;
     });
+
+    return this.connectPromise;
   }
 
   /** Send a text turn to the voice agent. */
@@ -164,8 +178,8 @@ export class VoiceAgentClient {
   /** Send an audio chunk (Buffer, Uint8Array, or ArrayBuffer) to the voice agent. */
   sendAudio(chunk: ArrayBuffer | ArrayBufferView): void {
     const ws = this.requireConnected();
-    const data = encodeBase64(chunk);
-    ws.send(JSON.stringify({ type: 'audio', data }));
+    const audio = encodeBase64(chunk);
+    ws.send(JSON.stringify({ type: 'audio', audio }));
   }
 
   /** Respond to a `confirmation_required` event from the server. */
@@ -216,7 +230,7 @@ export class VoiceAgentClient {
     if (!ws) {
       return;
     }
-    if (ws.readyState !== WS_OPEN) {
+    if (ws.readyState === 2 || ws.readyState === 3) {
       this.ws = null;
       return;
     }
@@ -286,11 +300,35 @@ export class VoiceAgentClient {
         });
         break;
       case 'audio': {
-        const b64 = typeof parsed.data === 'string' ? parsed.data : '';
+        const b64 =
+          typeof parsed.audio === 'string'
+            ? parsed.audio
+            : typeof parsed.data === 'string'
+              ? parsed.data
+              : '';
+        let audioBytes: Uint8Array;
+        try {
+          audioBytes = b64 ? decodeBase64(b64) : new Uint8Array(0);
+        } catch {
+          this.emit('error', {
+            type: 'error',
+            message: 'Received invalid base64 audio from server',
+          });
+          break;
+        }
+        const format = typeof parsed.format === 'string' ? parsed.format : undefined;
+        const sampleRate =
+          typeof parsed.sampleRate === 'number'
+            ? parsed.sampleRate
+            : typeof parsed.sample_rate === 'number'
+              ? parsed.sample_rate
+              : undefined;
         this.emit('audio', {
           type: 'audio',
-          audio: b64 ? decodeBase64(b64) : new Uint8Array(0),
+          audio: audioBytes,
           data: b64 || undefined,
+          format,
+          sampleRate,
         });
         break;
       }

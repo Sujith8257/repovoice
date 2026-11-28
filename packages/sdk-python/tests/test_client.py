@@ -26,25 +26,27 @@ class TestSerialization:
         raw = VoiceAgentClient.serialize_audio(pcm)
         payload = json.loads(raw)
         assert payload["type"] == "audio"
-        assert base64.b64decode(payload["data"]) == pcm
+        assert base64.b64decode(payload["audio"]) == pcm
 
     def test_serialize_audio_invalid_type(self) -> None:
         with pytest.raises(TypeError):
             VoiceAgentClient.serialize_audio("not-bytes")  # type: ignore[arg-type]
 
     def test_serialize_tool_confirmation_approved(self) -> None:
-        raw = VoiceAgentClient.serialize_tool_confirmation("call-42", approved=True)
+        raw = VoiceAgentClient.serialize_tool_confirmation("call-42", "tok-1", approved=True)
         assert json.loads(raw) == {
-            "type": "tool_confirmation",
-            "call_id": "call-42",
+            "type": "confirm_tool_call",
+            "callId": "call-42",
+            "confirmationToken": "tok-1",
             "approved": True,
         }
 
     def test_serialize_tool_confirmation_denied(self) -> None:
-        raw = VoiceAgentClient.serialize_tool_confirmation("call-99", approved=False)
+        raw = VoiceAgentClient.serialize_tool_confirmation("call-99", "tok-2", approved=False)
         assert json.loads(raw) == {
-            "type": "tool_confirmation",
-            "call_id": "call-99",
+            "type": "confirm_tool_call",
+            "callId": "call-99",
+            "confirmationToken": "tok-2",
             "approved": False,
         }
 
@@ -108,6 +110,32 @@ class TestEventParsing:
         assert event.code == "unauthorized"
         assert event.error == "Invalid API key"
 
+    def test_parse_camel_case_and_invalid_frames(self) -> None:
+        ev = VoiceEvent.from_raw(
+            json.dumps(
+                {
+                    "type": "confirmation_required",
+                    "callId": "call-9",
+                    "confirmationToken": "tok-9",
+                    "tool": "delete_user",
+                    "riskLevel": "destructive",
+                    "arguments": {"id": "1"},
+                }
+            )
+        )
+        assert ev.call_id == "call-9"
+        assert ev.confirmation_token == "tok-9"
+        assert ev.tool_name == "delete_user"
+        assert ev.risk_level == "destructive"
+
+        bad_json = VoiceEvent.from_raw("{not-json")
+        assert bad_json.type == "error"
+        assert bad_json.error is not None
+
+        bad_b64 = VoiceEvent.from_raw(json.dumps({"type": "audio", "audio": "!!!"}))
+        assert bad_b64.type == "error"
+        assert bad_b64.error is not None
+
 
 class TestWebSocketRoundTrip:
     async def test_round_trip_with_callbacks_and_iteration(self) -> None:
@@ -147,13 +175,13 @@ class TestWebSocketRoundTrip:
                             }
                         )
                     )
-                elif msg["type"] == "tool_confirmation":
+                elif msg["type"] == "confirm_tool_call":
                     await websocket.send(
                         json.dumps(
                             {
                                 "type": "tool_call",
-                                "call_id": msg["call_id"],
-                                "tool_name": "send_email",
+                                "callId": msg["callId"],
+                                "tool": "send_email",
                                 "result": {"sent": msg["approved"]},
                             }
                         )
@@ -163,7 +191,9 @@ class TestWebSocketRoundTrip:
                         json.dumps(
                             {
                                 "type": "audio",
-                                "data": msg["data"],
+                                "audio": msg["audio"],
+                                "format": "pcm16",
+                                "sampleRate": 24000,
                             }
                         )
                     )
@@ -204,10 +234,11 @@ class TestWebSocketRoundTrip:
                 assert not client.connected
 
             assert received_headers.get("authorization") == "Bearer secret-token"
-            assert [m["type"] for m in server_received] == ["text", "tool_confirmation", "audio"]
+            assert [m["type"] for m in server_received] == ["text", "confirm_tool_call", "audio"]
             assert server_received[1] == {
-                "type": "tool_confirmation",
-                "call_id": "call-1",
+                "type": "confirm_tool_call",
+                "callId": "call-1",
+                "confirmationToken": "",
                 "approved": True,
             }
             assert len(transcript_events) == 1

@@ -37,7 +37,10 @@ class VoiceEvent:
     role: str | None = None
     is_final: bool | None = None
     audio: bytes | None = None
+    format: str | None = None
+    sample_rate: int | None = None
     call_id: str | None = None
+    confirmation_token: str | None = None
     tool_name: str | None = None
     arguments: dict[str, Any] | None = None
     result: Any = None
@@ -52,7 +55,14 @@ class VoiceEvent:
             audio_bytes = bytes(raw)
             return cls(type="audio", data={"size": len(audio_bytes)}, audio=audio_bytes)
 
-        payload = json.loads(raw)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return cls(
+                type="error",
+                data={"raw": raw},
+                error="Received invalid JSON message from server",
+            )
         if not isinstance(payload, dict):
             return cls(
                 type="error",
@@ -63,22 +73,37 @@ class VoiceEvent:
         event_type = str(payload.get("type", "error"))
         audio_bytes: bytes | None = None
         if event_type == "audio":
-            encoded = payload.get("data") or payload.get("audio")
+            encoded = payload.get("audio") or payload.get("data")
             if isinstance(encoded, str):
-                audio_bytes = base64.b64decode(encoded)
+                try:
+                    audio_bytes = base64.b64decode(encoded, validate=True)
+                except Exception:
+                    return cls(
+                        type="error",
+                        data=payload,
+                        error="Received invalid base64 audio from server",
+                    )
+
+        is_final = payload.get("isFinal") if "isFinal" in payload else payload.get("is_final")
+        sample_rate = (
+            payload.get("sampleRate") if "sampleRate" in payload else payload.get("sample_rate")
+        )
 
         return cls(
             type=event_type,
             data=payload,
             text=payload.get("text"),
             role=payload.get("role"),
-            is_final=payload.get("is_final"),
+            is_final=is_final,
             audio=audio_bytes,
-            call_id=payload.get("call_id"),
-            tool_name=payload.get("tool_name") or payload.get("name"),
+            format=payload.get("format"),
+            sample_rate=sample_rate,
+            call_id=payload.get("callId") or payload.get("call_id"),
+            confirmation_token=payload.get("confirmationToken") or payload.get("confirmation_token"),
+            tool_name=payload.get("tool") or payload.get("tool_name") or payload.get("name"),
             arguments=payload.get("arguments"),
             result=payload.get("result"),
-            risk_level=payload.get("risk_level"),
+            risk_level=payload.get("riskLevel") or payload.get("risk_level"),
             error=payload.get("error") or payload.get("message") if event_type == "error" else None,
             code=payload.get("code"),
         )
@@ -148,7 +173,7 @@ class VoiceAgentClient:
         if not isinstance(audio_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("audio_bytes must be bytes-like")
         encoded = base64.b64encode(bytes(audio_bytes)).decode("ascii")
-        return json.dumps({"type": "audio", "data": encoded})
+        return json.dumps({"type": "audio", "audio": encoded})
 
     @staticmethod
     def serialize_text(text: str) -> str:
@@ -158,14 +183,19 @@ class VoiceAgentClient:
         return json.dumps({"type": "text", "text": text})
 
     @staticmethod
-    def serialize_tool_confirmation(call_id: str, approved: bool = True) -> str:
+    def serialize_tool_confirmation(
+        call_id: str,
+        confirmation_token: str = "",
+        approved: bool = True,
+    ) -> str:
         """Serialize a tool confirmation response into a JSON protocol frame."""
         if not call_id or not isinstance(call_id, str):
             raise ValueError("call_id must be a non-empty string")
         return json.dumps(
             {
-                "type": "tool_confirmation",
-                "call_id": call_id,
+                "type": "confirm_tool_call",
+                "callId": call_id,
+                "confirmationToken": confirmation_token,
                 "approved": bool(approved),
             }
         )
@@ -180,10 +210,21 @@ class VoiceAgentClient:
         ws = self._require_connection()
         await ws.send(self.serialize_text(text))
 
-    async def confirm_tool_call(self, call_id: str, approved: bool = True) -> None:
+    async def confirm_tool_call(
+        self,
+        call_id: str,
+        confirmation_token: str = "",
+        approved: bool = True,
+    ) -> None:
         """Approve or deny a pending tool call requested by the voice agent."""
         ws = self._require_connection()
-        await ws.send(self.serialize_tool_confirmation(call_id, approved=approved))
+        await ws.send(
+            self.serialize_tool_confirmation(
+                call_id,
+                confirmation_token=confirmation_token,
+                approved=approved,
+            )
+        )
 
     def on(
         self,
@@ -222,7 +263,9 @@ class VoiceAgentClient:
 
     async def receive_event(self) -> VoiceEvent | None:
         """Receive and dispatch a single event, returning None when the socket closes."""
-        ws = self._require_connection()
+        ws = self._ws
+        if ws is None:
+            raise RuntimeError("VoiceAgentClient is not connected. Call connect() first.")
         try:
             raw = await ws.recv()
         except ConnectionClosed:
@@ -234,7 +277,7 @@ class VoiceAgentClient:
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         """Yield events from the server until the WebSocket connection closes."""
-        while self.connected:
+        while self._ws is not None:
             event = await self.receive_event()
             if event is None:
                 break
