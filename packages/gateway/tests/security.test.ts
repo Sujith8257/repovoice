@@ -131,6 +131,29 @@ describe('PolicyEngine security hardening', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('redacts secrets in compound and camelCase keys', () => {
+    const { dir, path } = makeTempAuditPath();
+    try {
+      const engine = new PolicyEngine({ mode: 'read-write' }, path);
+      engine.evaluate('delete_user', 'destructive', {
+        id: '1',
+        access_token: 'oauth-secret',
+        'api-key': 'key-secret',
+        authToken: 'bearer-secret',
+        nested: { client_secret: 'client-secret' },
+      });
+      expect(engine.readAuditLog()[0]?.args).toEqual({
+        id: '1',
+        access_token: '[REDACTED]',
+        'api-key': '[REDACTED]',
+        authToken: '[REDACTED]',
+        nested: { client_secret: '[REDACTED]' },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('GatewayServer security hardening', () => {
